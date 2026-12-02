@@ -5,6 +5,7 @@ export type NavIconKey =
   | "academics"
   | "people"
   | "attendance"
+  | "exams"
   | "fees"
   | "audit";
 
@@ -56,6 +57,19 @@ const FEE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
   "accountant",
 ]);
 
+const EXAM_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
+const MARKS_ENTRY_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+  "faculty",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
 }
@@ -74,6 +88,14 @@ export function isAttendanceMarkerRole(role: UserRole): boolean {
 
 export function isFeeAdminRole(role: UserRole): boolean {
   return FEE_ADMIN_ROLES.has(role);
+}
+
+export function isExamAdminRole(role: UserRole): boolean {
+  return EXAM_ADMIN_ROLES.has(role);
+}
+
+export function isMarksEntryRole(role: UserRole): boolean {
+  return MARKS_ENTRY_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -99,6 +121,12 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
     title: "Attendance",
     href: "/dashboard/attendance",
     icon: "attendance",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "Exams",
+    href: "/dashboard/exams",
+    icon: "exams",
     roles: ["super_admin", "principal", "hod", "faculty", "student"],
   },
   {

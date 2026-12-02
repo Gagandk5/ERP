@@ -61,6 +61,9 @@ src/
       attendance/
         actions.ts
         page.tsx
+      fees/
+        actions.ts
+        page.tsx
       people/
         actions.ts
         page.tsx
@@ -92,6 +95,13 @@ src/
     dashboard/
       dashboard-shell.tsx
       sidebar-nav.tsx
+    fees/
+      fee-structures-tab.tsx
+      fees-tabs.tsx
+      invoices-tab.tsx
+      printable-receipt-dialog.tsx
+      receipts-tab.tsx
+      student-fees-view.tsx
     onboarding/
       onboarding-form.tsx
     people/
@@ -123,9 +133,11 @@ src/
     validations/
       academics.ts
       attendance.ts
+      fees.ts
       onboarding.ts
       people.ts
     csv.ts
+    format.ts
     navigation.ts
     utils.ts
   types/
@@ -139,6 +151,7 @@ supabase/
     003_academics_schema.sql
     004_people_schema.sql
     005_attendance_schema.sql
+    006_fees_schema.sql
 .env.local.example
 .gitignore
 AGENTS.md
@@ -2036,6 +2049,519 @@ export default function AttendancePage() {
 }
 </file>
 
+<file path="src/app/dashboard/fees/actions.ts">
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { isFeeAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import {
+  feeIdSchema,
+  feeStructureInputSchema,
+  generateBatchInvoicesSchema,
+  recordFeePaymentSchema,
+} from "@/lib/validations/fees";
+import type { FeePaymentMethod, Json, Profile } from "@/types";
+
+export interface FeeActionResult<T = undefined> {
+  ok: boolean;
+  message: string;
+  data?: T;
+}
+
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>;
+
+interface FeeAdminContext {
+  supabase: SupabaseServerClient;
+  profile: Profile;
+}
+
+async function requireFeeAdmin(): Promise<
+  { ok: true; ctx: FeeAdminContext } | { ok: false; message: string }
+> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { ok: false, message: "Authentication required." };
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, message: "Active profile not found." };
+  }
+
+  if (!isFeeAdminRole(profile.role)) {
+    return {
+      ok: false,
+      message:
+        "Only Super Admins, Principals, and Accountants can manage fees.",
+    };
+  }
+
+  return { ok: true, ctx: { supabase, profile } };
+}
+
+async function recordAuditLog(
+  ctx: FeeAdminContext,
+  params: {
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    old_data?: Json | null;
+    new_data?: Json | null;
+  }
+) {
+  await ctx.supabase.from("audit_logs").insert({
+    institution_id: ctx.profile.institution_id,
+    user_id: ctx.profile.id,
+    action: params.action,
+    entity_type: params.entity_type,
+    entity_id: params.entity_id,
+    old_data: params.old_data ?? null,
+    new_data: params.new_data ?? null,
+  });
+}
+
+function mapPgError(
+  error: { code?: string; message?: string },
+  duplicateMessage: string,
+  fkMessage = "Referenced academic year, program, or fee record does not exist or is in use."
+): string {
+  if (error.code === "23505") {
+    return duplicateMessage;
+  }
+  if (error.code === "23503") {
+    return fkMessage;
+  }
+  return error.message || "Operation failed. Please try again.";
+}
+
+function revalidateFeePaths() {
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/fees");
+}
+
+// ============================================================================
+// Fee Structures
+// ============================================================================
+
+export async function createFeeStructureAction(input: {
+  academic_year_id: string;
+  program_id: string;
+  semester: number | string;
+  name: string;
+  amount: number | string;
+  due_date: string;
+}): Promise<FeeActionResult> {
+  const auth = await requireFeeAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = feeStructureInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid fee structure data.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const [{ data: academicYear }, { data: program }] = await Promise.all([
+    supabase
+      .from("academic_years")
+      .select("id")
+      .eq("id", parsed.data.academic_year_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle(),
+    supabase
+      .from("programs")
+      .select("id, code, total_semesters")
+      .eq("id", parsed.data.program_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle(),
+  ]);
+
+  if (!academicYear) {
+    return { ok: false, message: "Selected academic year not found." };
+  }
+
+  if (!program) {
+    return { ok: false, message: "Selected program not found." };
+  }
+
+  if (parsed.data.semester > program.total_semesters) {
+    return {
+      ok: false,
+      message: `Semester cannot exceed ${program.total_semesters} for ${program.code}.`,
+    };
+  }
+
+  const { data: inserted, error } = await supabase
+    .from("fee_structures")
+    .insert({
+      institution_id: profile.institution_id,
+      academic_year_id: parsed.data.academic_year_id,
+      program_id: parsed.data.program_id,
+      semester: parsed.data.semester,
+      name: parsed.data.name,
+      amount: parsed.data.amount,
+      due_date: parsed.data.due_date,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A fee structure with this name already exists for that academic year, program, and semester."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "fee_structure",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidateFeePaths();
+  return { ok: true, message: `Fee structure "${inserted.name}" created.` };
+}
+
+export async function deleteFeeStructureAction(input: {
+  id: string;
+}): Promise<FeeActionResult> {
+  const auth = await requireFeeAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = feeIdSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid fee structure ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("fee_structures")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Fee structure not found." };
+  }
+
+  const { error } = await supabase
+    .from("fee_structures")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error,
+        "Unable to delete fee structure.",
+        "Cannot delete this fee structure because invoices have already been generated for it."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "fee_structure",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateFeePaths();
+  return { ok: true, message: `Fee structure "${existing.name}" deleted.` };
+}
+
+// ============================================================================
+// Atomic Bulk Batch Billing & Fee Payment Recording
+// ============================================================================
+
+export async function generateBatchInvoicesAction(input: {
+  batch_id: string;
+  fee_structure_id: string;
+}): Promise<
+  FeeActionResult<{ created_count: number; skipped_count: number }>
+> {
+  const auth = await requireFeeAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = generateBatchInvoicesSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message:
+        parsed.error.issues[0]?.message ?? "Invalid batch billing selection.",
+    };
+  }
+
+  const { supabase } = auth.ctx;
+  const { data, error } = await supabase.rpc("generate_batch_invoices", {
+    p_batch_id: parsed.data.batch_id,
+    p_fee_structure_id: parsed.data.fee_structure_id,
+  });
+
+  if (error || !data || typeof data !== "object" || Array.isArray(data)) {
+    return {
+      ok: false,
+      message: error?.message ?? "Failed to generate batch invoices.",
+    };
+  }
+
+  const result = data as { created_count: number; skipped_count: number };
+  revalidateFeePaths();
+
+  return {
+    ok: true,
+    message: `Generated ${result.created_count} invoice(s); skipped ${result.skipped_count} existing invoice(s).`,
+    data: result,
+  };
+}
+
+export async function recordFeePaymentAction(input: {
+  invoice_id: string;
+  amount: number | string;
+  payment_date: string;
+  payment_method: FeePaymentMethod;
+  reference_number?: string;
+  remarks?: string;
+}): Promise<
+  FeeActionResult<{
+    payment_id: string;
+    receipt_number: string;
+    new_status: string;
+    remaining_balance: number;
+  }>
+> {
+  const auth = await requireFeeAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = recordFeePaymentSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid payment details.",
+    };
+  }
+
+  const { supabase } = auth.ctx;
+  const { data, error } = await supabase.rpc("record_fee_payment", {
+    p_invoice_id: parsed.data.invoice_id,
+    p_amount: parsed.data.amount,
+    p_payment_date: parsed.data.payment_date,
+    p_payment_method: parsed.data.payment_method,
+    p_reference_number: parsed.data.reference_number,
+    p_remarks: parsed.data.remarks,
+  });
+
+  if (error || !data || typeof data !== "object" || Array.isArray(data)) {
+    return {
+      ok: false,
+      message: error?.message ?? "Failed to record fee payment.",
+    };
+  }
+
+  const result = data as {
+    payment_id: string;
+    receipt_number: string;
+    new_status: string;
+    remaining_balance: number;
+  };
+
+  revalidateFeePaths();
+  return {
+    ok: true,
+    message: `Payment recorded (${result.receipt_number}).`,
+    data: result,
+  };
+}
+</file>
+
+<file path="src/app/dashboard/fees/page.tsx">
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { FeesTabs } from "@/components/fees/fees-tabs";
+import { StudentFeesView } from "@/components/fees/student-fees-view";
+import { getDashboardContext } from "@/lib/auth/session";
+import { isFeeAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type {
+  FeeInvoiceWithRelations,
+  FeePaymentWithRelations,
+  FeeStructureWithRelations,
+} from "@/types";
+
+function FeesSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
+      <div className="h-10 w-96 animate-pulse rounded-md bg-muted" />
+      <div className="h-72 animate-pulse rounded-lg border border-border bg-card" />
+    </div>
+  );
+}
+
+async function FeesContent() {
+  const { profile, institution } = await getDashboardContext();
+
+  if (profile.role === "hod" || profile.role === "faculty") {
+    redirect("/dashboard");
+  }
+
+  const supabase = await createClient();
+  const todayDate = new Date().toISOString().slice(0, 10);
+
+  if (profile.role === "student") {
+    const [invoicesRes, paymentsRes] = await Promise.all([
+      supabase
+        .from("fee_invoices")
+        .select(
+          "*, student:students(id, roll_number, full_name, batch_id, batch:batches(id, name)), fee_structure:fee_structures(id, name, semester)"
+        )
+        .eq("institution_id", institution.id)
+        .order("due_date", { ascending: false }),
+      supabase
+        .from("fee_payments")
+        .select(
+          "*, student:students(id, roll_number, full_name), invoice:fee_invoices(id, invoice_number, fee_structure:fee_structures(id, name))"
+        )
+        .eq("institution_id", institution.id)
+        .order("payment_date", { ascending: false })
+        .order("created_at", { ascending: false }),
+    ]);
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            My Fees &amp; Receipts
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Read-only fee ledger and payment receipts for {institution.name}.
+          </p>
+        </div>
+
+        <StudentFeesView
+          institution={{
+            name: institution.name,
+            code: institution.code,
+            affiliation_university: institution.affiliation_university,
+          }}
+          invoices={(invoicesRes.data ?? []) as FeeInvoiceWithRelations[]}
+          payments={(paymentsRes.data ?? []) as FeePaymentWithRelations[]}
+          todayDate={todayDate}
+        />
+      </div>
+    );
+  }
+
+  if (!isFeeAdminRole(profile.role)) {
+    redirect("/dashboard");
+  }
+
+  const [
+    structuresRes,
+    invoicesRes,
+    paymentsRes,
+    academicYearsRes,
+    programsRes,
+    batchesRes,
+  ] = await Promise.all([
+    supabase
+      .from("fee_structures")
+      .select(
+        "*, academic_year:academic_years(id, name, is_current), program:programs(id, name, code, total_semesters)"
+      )
+      .eq("institution_id", institution.id)
+      .order("due_date", { ascending: false }),
+    supabase
+      .from("fee_invoices")
+      .select(
+        "*, student:students(id, roll_number, full_name, batch_id, batch:batches(id, name)), fee_structure:fee_structures(id, name, semester)"
+      )
+      .eq("institution_id", institution.id)
+      .order("due_date", { ascending: false })
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("fee_payments")
+      .select(
+        "*, student:students(id, roll_number, full_name), invoice:fee_invoices(id, invoice_number, fee_structure:fee_structures(id, name))"
+      )
+      .eq("institution_id", institution.id)
+      .order("payment_date", { ascending: false })
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("academic_years")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .order("start_date", { ascending: false }),
+    supabase
+      .from("programs")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .order("name", { ascending: true }),
+    supabase
+      .from("batches")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .order("name", { ascending: true }),
+  ]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          Fees &amp; Billing
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          Manage fee structures, generate batch invoices, record payments, and
+          issue printable receipts for {institution.name}.
+        </p>
+      </div>
+
+      <FeesTabs
+        institution={{
+          name: institution.name,
+          code: institution.code,
+          affiliation_university: institution.affiliation_university,
+        }}
+        structures={(structuresRes.data ?? []) as FeeStructureWithRelations[]}
+        invoices={(invoicesRes.data ?? []) as FeeInvoiceWithRelations[]}
+        payments={(paymentsRes.data ?? []) as FeePaymentWithRelations[]}
+        academicYears={academicYearsRes.data ?? []}
+        programs={programsRes.data ?? []}
+        batches={batchesRes.data ?? []}
+        todayDate={todayDate}
+      />
+    </div>
+  );
+}
+
+export default function FeesPage() {
+  return (
+    <Suspense fallback={<FeesSkeleton />}>
+      <FeesContent />
+    </Suspense>
+  );
+}
+</file>
+
 <file path="src/app/dashboard/people/actions.ts">
 "use server";
 
@@ -2935,140 +3461,6 @@ export default function OnboardingPage() {
       </Suspense>
     </main>
   );
-}
-</file>
-
-<file path="src/app/globals.css">
-@import "tailwindcss";
-@import "tw-animate-css";
-@import "shadcn/tailwind.css";
-
-@custom-variant dark (&:is(.dark *));
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-  --font-heading: var(--font-geist-sans);
-  --color-sidebar-ring: var(--sidebar-ring);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar: var(--sidebar);
-  --color-chart-5: var(--chart-5);
-  --color-chart-4: var(--chart-4);
-  --color-chart-3: var(--chart-3);
-  --color-chart-2: var(--chart-2);
-  --color-chart-1: var(--chart-1);
-  --color-ring: var(--ring);
-  --color-input: var(--input);
-  --color-border: var(--border);
-  --color-destructive: var(--destructive);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-accent: var(--accent);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-muted: var(--muted);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-secondary: var(--secondary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-primary: var(--primary);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-popover: var(--popover);
-  --color-card-foreground: var(--card-foreground);
-  --color-card: var(--card);
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
-  --radius-3xl: calc(var(--radius) * 2.2);
-  --radius-4xl: calc(var(--radius) * 2.6);
-}
-
-/* Professional Slate / Zinc administrative theme */
-:root {
-  --background: oklch(0.985 0.002 247.839);
-  --foreground: oklch(0.141 0.005 285.823);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.141 0.005 285.823);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.141 0.005 285.823);
-  --primary: oklch(0.21 0.034 264.665);
-  --primary-foreground: oklch(0.985 0.002 247.839);
-  --secondary: oklch(0.967 0.003 264.542);
-  --secondary-foreground: oklch(0.21 0.034 264.665);
-  --muted: oklch(0.967 0.003 264.542);
-  --muted-foreground: oklch(0.551 0.027 264.364);
-  --accent: oklch(0.967 0.003 264.542);
-  --accent-foreground: oklch(0.21 0.034 264.665);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.92 0.004 286.32);
-  --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.551 0.027 264.364);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --radius: 0.5rem;
-  --sidebar: oklch(0.985 0.002 247.839);
-  --sidebar-foreground: oklch(0.141 0.005 285.823);
-  --sidebar-primary: oklch(0.21 0.034 264.665);
-  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-accent: oklch(0.967 0.003 264.542);
-  --sidebar-accent-foreground: oklch(0.21 0.034 264.665);
-  --sidebar-border: oklch(0.92 0.004 286.32);
-  --sidebar-ring: oklch(0.551 0.027 264.364);
-}
-
-.dark {
-  --background: oklch(0.141 0.005 285.823);
-  --foreground: oklch(0.985 0.002 247.839);
-  --card: oklch(0.183 0.006 285.79);
-  --card-foreground: oklch(0.985 0.002 247.839);
-  --popover: oklch(0.183 0.006 285.79);
-  --popover-foreground: oklch(0.985 0.002 247.839);
-  --primary: oklch(0.928 0.006 264.531);
-  --primary-foreground: oklch(0.21 0.034 264.665);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0.002 247.839);
-  --muted: oklch(0.274 0.006 286.033);
-  --muted-foreground: oklch(0.705 0.015 286.067);
-  --accent: oklch(0.274 0.006 286.033);
-  --accent-foreground: oklch(0.985 0.002 247.839);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.552 0.016 285.938);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.183 0.006 285.79);
-  --sidebar-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-primary: oklch(0.488 0.243 264.376);
-  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-accent: oklch(0.274 0.006 286.033);
-  --sidebar-accent-foreground: oklch(0.985 0.002 247.839);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.552 0.016 285.938);
-}
-
-@layer base {
-  * {
-    @apply border-border outline-ring/50;
-  }
-  body {
-    @apply bg-background text-foreground;
-  }
-  html {
-    @apply font-sans;
-  }
 }
 </file>
 
@@ -6263,6 +6655,1798 @@ export function SidebarNav({ role, onNavigate }: SidebarNavProps) {
 }
 </file>
 
+<file path="src/components/fees/fee-structures-tab.tsx">
+"use client";
+
+import { useMemo, useState, useTransition } from "react";
+import { CheckCircle2, FileSpreadsheet, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createFeeStructureAction,
+  deleteFeeStructureAction,
+  generateBatchInvoicesAction,
+} from "@/app/dashboard/fees/actions";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { formatCurrency } from "@/lib/format";
+import type {
+  AcademicYear,
+  Batch,
+  FeeStructureWithRelations,
+  Program,
+} from "@/types";
+
+interface FeeStructuresTabProps {
+  structures: FeeStructureWithRelations[];
+  academicYears: AcademicYear[];
+  programs: Program[];
+  batches: Batch[];
+  todayDate: string;
+}
+
+export function FeeStructuresTab({
+  structures,
+  academicYears,
+  programs,
+  batches,
+  todayDate,
+}: FeeStructuresTabProps) {
+  const [addOpen, setAddOpen] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] =
+    useState<FeeStructureWithRelations | null>(null);
+
+  // Add Fee Structure state
+  const [academicYearId, setAcademicYearId] = useState("");
+  const [programId, setProgramId] = useState("");
+  const [semester, setSemester] = useState("1");
+  const [name, setName] = useState("");
+  const [amount, setAmount] = useState("");
+  const [dueDate, setDueDate] = useState(todayDate);
+
+  // Generate Batch Invoices state
+  const [billingBatchId, setBillingBatchId] = useState("");
+  const [billingStructureId, setBillingStructureId] = useState("");
+  const [billingSummary, setBillingSummary] = useState<{
+    created_count: number;
+    skipped_count: number;
+  } | null>(null);
+
+  const [isPending, startTransition] = useTransition();
+
+  const defaultAcademicYearId =
+    academicYears.find((y) => y.is_current)?.id ?? academicYears[0]?.id ?? "";
+
+  const selectedProgram = programs.find((p) => p.id === programId);
+
+  const openAddDialog = () => {
+    setAcademicYearId(defaultAcademicYearId);
+    setProgramId(programs[0]?.id ?? "");
+    setSemester("1");
+    setName("");
+    setAmount("");
+    setDueDate(todayDate);
+    setAddOpen(true);
+  };
+
+  const selectedBillingBatch = batches.find((b) => b.id === billingBatchId);
+
+  const matchingStructuresForBatch = useMemo(() => {
+    if (!selectedBillingBatch) return [];
+    return structures.filter(
+      (s) =>
+        s.academic_year_id === selectedBillingBatch.academic_year_id &&
+        s.program_id === selectedBillingBatch.program_id &&
+        s.semester === selectedBillingBatch.semester
+    );
+  }, [structures, selectedBillingBatch]);
+
+  const activeBillingStructureId = matchingStructuresForBatch.some(
+    (s) => s.id === billingStructureId
+  )
+    ? billingStructureId
+    : (matchingStructuresForBatch[0]?.id ?? "");
+
+  const openBillingDialog = () => {
+    const firstBatch = batches[0];
+    setBillingBatchId(firstBatch?.id ?? "");
+    if (firstBatch) {
+      const firstMatch = structures.find(
+        (s) =>
+          s.academic_year_id === firstBatch.academic_year_id &&
+          s.program_id === firstBatch.program_id &&
+          s.semester === firstBatch.semester
+      );
+      setBillingStructureId(firstMatch?.id ?? "");
+    } else {
+      setBillingStructureId("");
+    }
+    setBillingSummary(null);
+    setBillingOpen(true);
+  };
+
+  const handleBatchSelectionChange = (nextBatchId: string) => {
+    setBillingBatchId(nextBatchId);
+    setBillingSummary(null);
+    const nextBatch = batches.find((b) => b.id === nextBatchId);
+    if (!nextBatch) {
+      setBillingStructureId("");
+      return;
+    }
+    const firstMatch = structures.find(
+      (s) =>
+        s.academic_year_id === nextBatch.academic_year_id &&
+        s.program_id === nextBatch.program_id &&
+        s.semester === nextBatch.semester
+    );
+    setBillingStructureId(firstMatch?.id ?? "");
+  };
+
+  const handleCreateStructure = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!academicYearId || !programId) {
+      toast.error("Please select an academic year and program.");
+      return;
+    }
+
+    startTransition(async () => {
+      const result = await createFeeStructureAction({
+        academic_year_id: academicYearId,
+        program_id: programId,
+        semester,
+        name,
+        amount,
+        due_date: dueDate,
+      });
+
+      if (result.ok) {
+        toast.success(result.message);
+        setAddOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  const handleGenerateInvoices = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!billingBatchId || !activeBillingStructureId) {
+      toast.error("Select both a batch and a matching fee structure.");
+      return;
+    }
+
+    startTransition(async () => {
+      const result = await generateBatchInvoicesAction({
+        batch_id: billingBatchId,
+        fee_structure_id: activeBillingStructureId,
+      });
+
+      if (result.ok) {
+        if (result.data) {
+          setBillingSummary(result.data);
+        }
+        toast.success(result.message);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  const handleDelete = () => {
+    if (!deleteTarget) return;
+    startTransition(async () => {
+      const result = await deleteFeeStructureAction({ id: deleteTarget.id });
+      if (result.ok) {
+        toast.success(result.message);
+        setDeleteTarget(null);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  const canAddStructure = academicYears.length > 0 && programs.length > 0;
+  const canGenerateBilling = batches.length > 0 && structures.length > 0;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">
+            Fee Structures &amp; Bulk Billing
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            Define fee heads per program, semester, and academic year, then
+            generate batch invoices.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={openBillingDialog}
+            disabled={!canGenerateBilling}
+            className="gap-1.5"
+          >
+            <FileSpreadsheet className="size-4" />
+            Generate Batch Invoices
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={openAddDialog}
+            disabled={!canAddStructure}
+            className="gap-1.5"
+          >
+            <Plus className="size-4" />
+            Add Fee Structure
+          </Button>
+        </div>
+      </div>
+
+      {!canAddStructure && (
+        <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Configure at least one academic year and one program in Academics
+          before creating fee structures.
+        </p>
+      )}
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Fee Head</TableHead>
+              <TableHead>Academic Year</TableHead>
+              <TableHead>Program</TableHead>
+              <TableHead>Semester</TableHead>
+              <TableHead className="text-right">Amount</TableHead>
+              <TableHead>Due Date</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {structures.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={7}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No fee structures defined yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              structures.map((item) => (
+                <TableRow key={item.id}>
+                  <TableCell className="font-medium">{item.name}</TableCell>
+                  <TableCell>
+                    {item.academic_year ? (
+                      <div className="flex items-center gap-1.5">
+                        <span>{item.academic_year.name}</span>
+                        {item.academic_year.is_current && (
+                          <Badge variant="secondary" className="text-[10px]">
+                            Current
+                          </Badge>
+                        )}
+                      </div>
+                    ) : (
+                      "—"
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {item.program
+                      ? `${item.program.name} (${item.program.code})`
+                      : "—"}
+                  </TableCell>
+                  <TableCell>Sem {item.semester}</TableCell>
+                  <TableCell className="text-right font-mono text-xs font-semibold">
+                    {formatCurrency(Number(item.amount))}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {item.due_date}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label={`Delete ${item.name}`}
+                      onClick={() => setDeleteTarget(item)}
+                    >
+                      <Trash2 className="size-4 text-destructive" />
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      {/* Add Fee Structure Dialog */}
+      <Dialog open={addOpen} onOpenChange={setAddOpen}>
+        <DialogContent className="max-w-lg">
+          <form onSubmit={handleCreateStructure} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Add Fee Structure</DialogTitle>
+              <DialogDescription>
+                Create a fee head for a specific academic year, program, and
+                semester.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fs-ay">Academic Year</Label>
+                  <Select
+                    value={academicYearId}
+                    onValueChange={setAcademicYearId}
+                  >
+                    <SelectTrigger id="fs-ay" className="w-full">
+                      <SelectValue placeholder="Academic year" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {academicYears.map((ay) => (
+                        <SelectItem key={ay.id} value={ay.id}>
+                          {ay.name}
+                          {ay.is_current ? " (Current)" : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="fs-program">Program</Label>
+                  <Select value={programId} onValueChange={setProgramId}>
+                    <SelectTrigger id="fs-program" className="w-full">
+                      <SelectValue placeholder="Program" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {programs.map((program) => (
+                        <SelectItem key={program.id} value={program.id}>
+                          {program.name} ({program.code})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="fs-name">Fee Head Name</Label>
+                <Input
+                  id="fs-name"
+                  placeholder="Tuition Fee"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fs-sem">Semester</Label>
+                  <Input
+                    id="fs-sem"
+                    type="number"
+                    min={1}
+                    max={selectedProgram?.total_semesters ?? 20}
+                    value={semester}
+                    onChange={(e) => setSemester(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="fs-amount">Amount</Label>
+                  <Input
+                    id="fs-amount"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    placeholder="45000"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="fs-due">Due Date</Label>
+                  <Input
+                    id="fs-due"
+                    type="date"
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setAddOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending ? "Saving..." : "Create Fee Structure"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Generate Batch Invoices Dialog */}
+      <Dialog open={billingOpen} onOpenChange={setBillingOpen}>
+        <DialogContent className="max-w-lg">
+          <form onSubmit={handleGenerateInvoices} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Generate Batch Invoices</DialogTitle>
+              <DialogDescription>
+                Create fee invoices for all active students in a batch who do
+                not yet have an invoice for the selected fee structure.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="bill-batch">Batch</Label>
+                <Select
+                  value={billingBatchId}
+                  onValueChange={handleBatchSelectionChange}
+                >
+                  <SelectTrigger id="bill-batch" className="w-full">
+                    <SelectValue placeholder="Select batch" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {batches.map((batch) => (
+                      <SelectItem key={batch.id} value={batch.id}>
+                        {batch.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="bill-structure">Matching Fee Structure</Label>
+                <Select
+                  value={activeBillingStructureId}
+                  onValueChange={setBillingStructureId}
+                  disabled={matchingStructuresForBatch.length === 0}
+                >
+                  <SelectTrigger id="bill-structure" className="w-full">
+                    <SelectValue
+                      placeholder={
+                        matchingStructuresForBatch.length === 0
+                          ? "No matching fee structure for batch"
+                          : "Select fee structure"
+                      }
+                    />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {matchingStructuresForBatch.map((s) => (
+                      <SelectItem key={s.id} value={s.id}>
+                        {s.name} — {formatCurrency(Number(s.amount))} (Due{" "}
+                        {s.due_date})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {selectedBillingBatch &&
+                matchingStructuresForBatch.length === 0 && (
+                  <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                    No fee structures exist for this batch&apos;s academic year,
+                    program, and semester (Sem {selectedBillingBatch.semester}).
+                  </p>
+                )}
+
+              {billingSummary && (
+                <div className="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+                  <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span>
+                    Created <strong>{billingSummary.created_count}</strong>{" "}
+                    invoice(s); skipped{" "}
+                    <strong>{billingSummary.skipped_count}</strong> existing.
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setBillingOpen(false)}
+                disabled={isPending}
+              >
+                Close
+              </Button>
+              <Button
+                type="submit"
+                disabled={isPending || !activeBillingStructureId}
+              >
+                {isPending ? "Generating..." : "Generate Invoices"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Fee Structure Dialog */}
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete Fee Structure</DialogTitle>
+            <DialogDescription>
+              {deleteTarget
+                ? `Delete "${deleteTarget.name}" (${formatCurrency(Number(deleteTarget.amount))})? This cannot be undone if no invoices reference it.`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setDeleteTarget(null)}
+              disabled={isPending}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={handleDelete}
+              disabled={isPending}
+            >
+              {isPending ? "Deleting..." : "Delete"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/fees/fees-tabs.tsx">
+"use client";
+
+import { FeeStructuresTab } from "@/components/fees/fee-structures-tab";
+import { InvoicesTab } from "@/components/fees/invoices-tab";
+import { ReceiptsTab } from "@/components/fees/receipts-tab";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type {
+  AcademicYear,
+  Batch,
+  FeeInvoiceWithRelations,
+  FeePaymentWithRelations,
+  FeeStructureWithRelations,
+  Institution,
+  Program,
+} from "@/types";
+
+interface FeesTabsProps {
+  institution: Pick<Institution, "name" | "code" | "affiliation_university">;
+  structures: FeeStructureWithRelations[];
+  invoices: FeeInvoiceWithRelations[];
+  payments: FeePaymentWithRelations[];
+  academicYears: AcademicYear[];
+  programs: Program[];
+  batches: Batch[];
+  todayDate: string;
+}
+
+export function FeesTabs({
+  institution,
+  structures,
+  invoices,
+  payments,
+  academicYears,
+  programs,
+  batches,
+  todayDate,
+}: FeesTabsProps) {
+  return (
+    <Tabs defaultValue="invoices" className="space-y-4">
+      <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1 sm:w-fit">
+        <TabsTrigger value="invoices">
+          Invoices &amp; Collection ({invoices.length})
+        </TabsTrigger>
+        <TabsTrigger value="structures">
+          Fee Structures &amp; Bulk Billing ({structures.length})
+        </TabsTrigger>
+        <TabsTrigger value="receipts">
+          Payment Receipts ({payments.length})
+        </TabsTrigger>
+      </TabsList>
+
+      <TabsContent value="invoices">
+        <InvoicesTab
+          invoices={invoices}
+          batches={batches}
+          todayDate={todayDate}
+        />
+      </TabsContent>
+
+      <TabsContent value="structures">
+        <FeeStructuresTab
+          structures={structures}
+          academicYears={academicYears}
+          programs={programs}
+          batches={batches}
+          todayDate={todayDate}
+        />
+      </TabsContent>
+
+      <TabsContent value="receipts">
+        <ReceiptsTab payments={payments} institution={institution} />
+      </TabsContent>
+    </Tabs>
+  );
+}
+</file>
+
+<file path="src/components/fees/invoices-tab.tsx">
+"use client";
+
+import { useMemo, useState, useTransition } from "react";
+import { Download, IndianRupee, Search } from "lucide-react";
+import { toast } from "sonner";
+import { recordFeePaymentAction } from "@/app/dashboard/fees/actions";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { formatCurrency, roundCurrency } from "@/lib/format";
+import {
+  FEE_PAYMENT_METHODS,
+  FEE_PAYMENT_METHOD_LABELS,
+} from "@/lib/validations/fees";
+import type {
+  Batch,
+  FeeInvoiceStatus,
+  FeeInvoiceWithRelations,
+  FeePaymentMethod,
+} from "@/types";
+
+interface InvoicesTabProps {
+  invoices: FeeInvoiceWithRelations[];
+  batches: Batch[];
+  todayDate: string;
+}
+
+const STATUS_BADGE_CLASS: Record<FeeInvoiceStatus, string> = {
+  paid: "border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300",
+  partial:
+    "border-amber-500/50 bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300",
+  pending: "border-border bg-secondary text-secondary-foreground",
+  overdue: "border-destructive/40 bg-destructive/10 text-destructive",
+  waived: "border-border bg-muted text-muted-foreground",
+};
+
+function escapeCsvCell(value: string | number): string {
+  const str = String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function InvoicesTab({
+  invoices,
+  batches,
+  todayDate,
+}: InvoicesTabProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [batchFilter, setBatchFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState("all");
+
+  const [collectingInvoice, setCollectingInvoice] =
+    useState<FeeInvoiceWithRelations | null>(null);
+  const [amount, setAmount] = useState("");
+  const [paymentDate, setPaymentDate] = useState(todayDate);
+  const [paymentMethod, setPaymentMethod] =
+    useState<FeePaymentMethod>("upi");
+  const [referenceNumber, setReferenceNumber] = useState("");
+  const [remarks, setRemarks] = useState("");
+  const [isPending, startTransition] = useTransition();
+
+  const enrichedInvoices = useMemo(() => {
+    return invoices.map((inv) => {
+      const amountDue = Number(inv.amount_due) || 0;
+      const discount = Number(inv.discount_amount) || 0;
+      const netDue = roundCurrency(Math.max(amountDue - discount, 0));
+      const paid = roundCurrency(Number(inv.amount_paid) || 0);
+      const balance = roundCurrency(Math.max(netDue - paid, 0));
+
+      const effectiveStatus: FeeInvoiceStatus =
+        inv.status !== "waived" &&
+        inv.status !== "paid" &&
+        balance > 0 &&
+        inv.due_date < todayDate
+          ? "overdue"
+          : inv.status;
+
+      return {
+        raw: inv,
+        netDue,
+        paid,
+        balance,
+        effectiveStatus,
+      };
+    });
+  }, [invoices, todayDate]);
+
+  const kpis = useMemo(() => {
+    let totalBilled = 0;
+    let totalCollected = 0;
+    let pendingBalance = 0;
+    let unpaidCount = 0;
+
+    for (const item of enrichedInvoices) {
+      if (item.raw.status !== "waived") {
+        totalBilled += item.netDue;
+        pendingBalance += item.balance;
+        if (item.balance > 0) {
+          unpaidCount += 1;
+        }
+      }
+      totalCollected += item.paid;
+    }
+
+    return {
+      totalBilled: roundCurrency(totalBilled),
+      totalCollected: roundCurrency(totalCollected),
+      pendingBalance: roundCurrency(pendingBalance),
+      unpaidCount,
+    };
+  }, [enrichedInvoices]);
+
+  const filteredInvoices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return enrichedInvoices.filter((item) => {
+      if (
+        batchFilter !== "all" &&
+        item.raw.student?.batch_id !== batchFilter
+      ) {
+        return false;
+      }
+
+      if (statusFilter !== "all" && item.effectiveStatus !== statusFilter) {
+        return false;
+      }
+
+      if (!q) return true;
+
+      return (
+        item.raw.invoice_number.toLowerCase().includes(q) ||
+        (item.raw.student?.full_name.toLowerCase().includes(q) ?? false) ||
+        (item.raw.student?.roll_number.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [enrichedInvoices, searchQuery, batchFilter, statusFilter]);
+
+  const openCollectModal = (
+    item: (typeof enrichedInvoices)[number]
+  ) => {
+    setCollectingInvoice(item.raw);
+    setAmount(item.balance.toFixed(2));
+    setPaymentDate(todayDate);
+    setPaymentMethod("upi");
+    setReferenceNumber("");
+    setRemarks("");
+  };
+
+  const handleRecordPayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!collectingInvoice) return;
+
+    startTransition(async () => {
+      const result = await recordFeePaymentAction({
+        invoice_id: collectingInvoice.id,
+        amount,
+        payment_date: paymentDate,
+        payment_method: paymentMethod,
+        reference_number: referenceNumber,
+        remarks,
+      });
+
+      if (result.ok) {
+        toast.success(result.message);
+        setCollectingInvoice(null);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  const defaulterRows = useMemo(
+    () =>
+      enrichedInvoices.filter(
+        (item) => item.balance > 0 && item.raw.status !== "waived"
+      ),
+    [enrichedInvoices]
+  );
+
+  const handleExportDefaultersCsv = () => {
+    const header = [
+      "Invoice Number",
+      "Roll Number",
+      "Student Name",
+      "Batch",
+      "Fee Head",
+      "Net Due",
+      "Paid",
+      "Balance",
+      "Due Date",
+      "Status",
+    ];
+
+    const lines = [
+      header.map(escapeCsvCell).join(","),
+      ...defaulterRows.map((item) =>
+        [
+          item.raw.invoice_number,
+          item.raw.student?.roll_number ?? "",
+          item.raw.student?.full_name ?? "",
+          item.raw.student?.batch?.name ?? "Unassigned",
+          item.raw.fee_structure?.name ?? "",
+          item.netDue.toFixed(2),
+          item.paid.toFixed(2),
+          item.balance.toFixed(2),
+          item.raw.due_date,
+          item.effectiveStatus.toUpperCase(),
+        ]
+          .map(escapeCsvCell)
+          .join(",")
+      ),
+    ];
+
+    const blob = new Blob([lines.join("\n")], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "fee-defaulters.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Total Billed
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight">
+              {formatCurrency(kpis.totalBilled)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Total Collected
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight text-emerald-700 dark:text-emerald-400">
+              {formatCurrency(kpis.totalCollected)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Pending Balance
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight">
+              {formatCurrency(kpis.pendingBalance)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Unpaid Invoices
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight">
+              {kpis.unpaidCount}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-1 flex-col gap-3 sm:flex-row">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              placeholder="Search student, roll no, or invoice #..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="pl-8"
+            />
+          </div>
+
+          <Select value={batchFilter} onValueChange={setBatchFilter}>
+            <SelectTrigger className="w-full sm:w-52">
+              <SelectValue placeholder="All Batches" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Batches</SelectItem>
+              {batches.map((batch) => (
+                <SelectItem key={batch.id} value={batch.id}>
+                  {batch.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select value={statusFilter} onValueChange={setStatusFilter}>
+            <SelectTrigger className="w-full sm:w-44">
+              <SelectValue placeholder="All Statuses" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Statuses</SelectItem>
+              <SelectItem value="pending">Pending</SelectItem>
+              <SelectItem value="partial">Partial</SelectItem>
+              <SelectItem value="paid">Paid</SelectItem>
+              <SelectItem value="overdue">Overdue</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleExportDefaultersCsv}
+          disabled={defaulterRows.length === 0}
+          className="gap-1.5"
+        >
+          <Download className="size-4" />
+          Export Defaulters CSV
+        </Button>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Invoice #</TableHead>
+              <TableHead>Student</TableHead>
+              <TableHead>Fee Head</TableHead>
+              <TableHead className="text-right">Net Due</TableHead>
+              <TableHead className="text-right">Paid</TableHead>
+              <TableHead className="text-right">Balance</TableHead>
+              <TableHead>Due Date</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Action</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {filteredInvoices.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={9}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  {invoices.length === 0
+                    ? "No invoices generated yet. Create a fee structure and run bulk billing."
+                    : "No invoices match your search or filters."}
+                </TableCell>
+              </TableRow>
+            ) : (
+              filteredInvoices.map((item) => (
+                <TableRow key={item.raw.id}>
+                  <TableCell className="font-mono text-xs">
+                    {item.raw.invoice_number}
+                  </TableCell>
+                  <TableCell>
+                    <div className="font-medium">
+                      {item.raw.student?.full_name ?? "—"}
+                    </div>
+                    <div className="font-mono text-xs text-muted-foreground">
+                      {item.raw.student?.roll_number ?? "—"}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {item.raw.fee_structure?.name ?? "—"}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs">
+                    {formatCurrency(item.netDue)}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs">
+                    {formatCurrency(item.paid)}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs font-semibold">
+                    {formatCurrency(item.balance)}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {item.raw.due_date}
+                  </TableCell>
+                  <TableCell>
+                    <Badge
+                      variant="outline"
+                      className={`capitalize ${STATUS_BADGE_CLASS[item.effectiveStatus]}`}
+                    >
+                      {item.effectiveStatus}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    {item.balance > 0 && item.raw.status !== "waived" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openCollectModal(item)}
+                        className="gap-1"
+                      >
+                        <IndianRupee className="size-3.5" />
+                        Collect Payment
+                      </Button>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog
+        open={Boolean(collectingInvoice)}
+        onOpenChange={(open) => {
+          if (!open) setCollectingInvoice(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <form onSubmit={handleRecordPayment} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Collect Fee Payment</DialogTitle>
+              <DialogDescription>
+                {collectingInvoice
+                  ? `Invoice ${collectingInvoice.invoice_number} · ${collectingInvoice.student?.full_name ?? ""} (${collectingInvoice.student?.roll_number ?? ""})`
+                  : ""}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="pay-amount">Amount</Label>
+                  <Input
+                    id="pay-amount"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={amount}
+                    onChange={(e) => setAmount(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="pay-date">Payment Date</Label>
+                  <Input
+                    id="pay-date"
+                    type="date"
+                    value={paymentDate}
+                    onChange={(e) => setPaymentDate(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="pay-method">Payment Method</Label>
+                  <Select
+                    value={paymentMethod}
+                    onValueChange={(val) =>
+                      setPaymentMethod(val as FeePaymentMethod)
+                    }
+                  >
+                    <SelectTrigger id="pay-method" className="w-full">
+                      <SelectValue placeholder="Method" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {FEE_PAYMENT_METHODS.map((method) => (
+                        <SelectItem key={method} value={method}>
+                          {FEE_PAYMENT_METHOD_LABELS[method]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="pay-ref">Reference #</Label>
+                  <Input
+                    id="pay-ref"
+                    placeholder="UTR / Cheque / Txn ID"
+                    value={referenceNumber}
+                    onChange={(e) => setReferenceNumber(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="pay-remarks">Remarks</Label>
+                <Input
+                  id="pay-remarks"
+                  placeholder="Optional payment note"
+                  value={remarks}
+                  onChange={(e) => setRemarks(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setCollectingInvoice(null)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending ? "Recording..." : "Record Payment"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/fees/printable-receipt-dialog.tsx">
+"use client";
+
+import { Printer } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Separator } from "@/components/ui/separator";
+import { formatCurrency } from "@/lib/format";
+import { FEE_PAYMENT_METHOD_LABELS } from "@/lib/validations/fees";
+import type { FeePaymentWithRelations, Institution } from "@/types";
+
+interface PrintableReceiptDialogProps {
+  payment: FeePaymentWithRelations | null;
+  institution: Pick<Institution, "name" | "code" | "affiliation_university">;
+  onOpenChange: (open: boolean) => void;
+}
+
+export function PrintableReceiptDialog({
+  payment,
+  institution,
+  onOpenChange,
+}: PrintableReceiptDialogProps) {
+  return (
+    <Dialog open={Boolean(payment)} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-lg sm:max-w-xl">
+        <DialogHeader className="no-print">
+          <DialogTitle>Payment Receipt</DialogTitle>
+          <DialogDescription>
+            Official fee payment receipt ready for printing or PDF export.
+          </DialogDescription>
+        </DialogHeader>
+
+        {payment && (
+          <div className="printable-receipt space-y-5 rounded-lg border border-border bg-white p-6 text-slate-900">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                  Official Fee Receipt
+                </p>
+                <h3 className="mt-1 text-xl font-bold tracking-tight text-slate-950">
+                  {institution.name}
+                </h3>
+                {institution.affiliation_university && (
+                  <p className="text-xs text-slate-600">
+                    Affiliated to {institution.affiliation_university}
+                  </p>
+                )}
+              </div>
+              <div className="text-right">
+                <p className="text-xs text-slate-500">Receipt No.</p>
+                <p className="font-mono text-sm font-semibold text-slate-950">
+                  {payment.receipt_number}
+                </p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Date: {payment.payment_date}
+                </p>
+              </div>
+            </div>
+
+            <Separator className="bg-slate-200" />
+
+            <div className="grid grid-cols-2 gap-4 text-sm">
+              <div>
+                <p className="text-xs text-slate-500">Student Name</p>
+                <p className="font-medium text-slate-950">
+                  {payment.student?.full_name ?? "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Roll Number</p>
+                <p className="font-mono font-medium text-slate-950">
+                  {payment.student?.roll_number ?? "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Fee Head</p>
+                <p className="font-medium text-slate-950">
+                  {payment.invoice?.fee_structure?.name ?? "Fee Payment"}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Invoice Number</p>
+                <p className="font-mono font-medium text-slate-950">
+                  {payment.invoice?.invoice_number ?? "—"}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Payment Method</p>
+                <p className="font-medium text-slate-950">
+                  {FEE_PAYMENT_METHOD_LABELS[payment.payment_method]}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Reference Number</p>
+                <p className="font-mono font-medium text-slate-950">
+                  {payment.reference_number || "—"}
+                </p>
+              </div>
+            </div>
+
+            {payment.remarks && (
+              <div className="rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                <span className="font-medium">Remarks:</span> {payment.remarks}
+              </div>
+            )}
+
+            <Separator className="bg-slate-200" />
+
+            <div className="flex items-center justify-between rounded-md bg-slate-100 px-4 py-3">
+              <span className="text-sm font-medium text-slate-700">
+                Amount Paid
+              </span>
+              <span className="text-xl font-bold tracking-tight text-slate-950">
+                {formatCurrency(Number(payment.amount))}
+              </span>
+            </div>
+
+            <p className="text-center text-[11px] text-slate-500">
+              System-generated receipt · {institution.name} ({institution.code})
+            </p>
+          </div>
+        )}
+
+        <DialogFooter className="no-print">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+          >
+            Close
+          </Button>
+          <Button
+            type="button"
+            onClick={() => window.print()}
+            className="gap-1.5"
+          >
+            <Printer className="size-4" />
+            Print Receipt
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+</file>
+
+<file path="src/components/fees/receipts-tab.tsx">
+"use client";
+
+import { useState } from "react";
+import { FileText } from "lucide-react";
+import { PrintableReceiptDialog } from "@/components/fees/printable-receipt-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { formatCurrency } from "@/lib/format";
+import { FEE_PAYMENT_METHOD_LABELS } from "@/lib/validations/fees";
+import type { FeePaymentWithRelations, Institution } from "@/types";
+
+interface ReceiptsTabProps {
+  payments: FeePaymentWithRelations[];
+  institution: Pick<Institution, "name" | "code" | "affiliation_university">;
+}
+
+export function ReceiptsTab({ payments, institution }: ReceiptsTabProps) {
+  const [selectedPayment, setSelectedPayment] =
+    useState<FeePaymentWithRelations | null>(null);
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-base font-semibold">Payment Receipts</h2>
+        <p className="text-sm text-muted-foreground">
+          Review recorded fee transactions and open printable official
+          receipts.
+        </p>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Receipt #</TableHead>
+              <TableHead>Date</TableHead>
+              <TableHead>Student</TableHead>
+              <TableHead>Fee Head</TableHead>
+              <TableHead>Method</TableHead>
+              <TableHead>Reference #</TableHead>
+              <TableHead className="text-right">Amount</TableHead>
+              <TableHead className="text-right">Receipt</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {payments.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={8}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No fee payments recorded yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              payments.map((payment) => (
+                <TableRow key={payment.id}>
+                  <TableCell className="font-mono text-xs font-medium">
+                    {payment.receipt_number}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {payment.payment_date}
+                  </TableCell>
+                  <TableCell>
+                    <div className="font-medium">
+                      {payment.student?.full_name ?? "—"}
+                    </div>
+                    <div className="font-mono text-xs text-muted-foreground">
+                      {payment.student?.roll_number ?? "—"}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {payment.invoice?.fee_structure?.name ?? "—"}
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="outline">
+                      {FEE_PAYMENT_METHOD_LABELS[payment.payment_method]}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground">
+                    {payment.reference_number || "—"}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs font-semibold">
+                    {formatCurrency(Number(payment.amount))}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setSelectedPayment(payment)}
+                      className="gap-1.5"
+                    >
+                      <FileText className="size-3.5" />
+                      View / Print Receipt
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <PrintableReceiptDialog
+        payment={selectedPayment}
+        institution={institution}
+        onOpenChange={(open) => {
+          if (!open) setSelectedPayment(null);
+        }}
+      />
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/fees/student-fees-view.tsx">
+"use client";
+
+import { useMemo, useState } from "react";
+import { FileText } from "lucide-react";
+import { PrintableReceiptDialog } from "@/components/fees/printable-receipt-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { formatCurrency, roundCurrency } from "@/lib/format";
+import { FEE_PAYMENT_METHOD_LABELS } from "@/lib/validations/fees";
+import type {
+  FeeInvoiceStatus,
+  FeeInvoiceWithRelations,
+  FeePaymentWithRelations,
+  Institution,
+} from "@/types";
+
+interface StudentFeesViewProps {
+  institution: Pick<Institution, "name" | "code" | "affiliation_university">;
+  invoices: FeeInvoiceWithRelations[];
+  payments: FeePaymentWithRelations[];
+  todayDate: string;
+}
+
+export function StudentFeesView({
+  institution,
+  invoices,
+  payments,
+  todayDate,
+}: StudentFeesViewProps) {
+  const [selectedPayment, setSelectedPayment] =
+    useState<FeePaymentWithRelations | null>(null);
+
+  const summary = useMemo(() => {
+    let billed = 0;
+    let paid = 0;
+    let balance = 0;
+
+    for (const inv of invoices) {
+      const net = Math.max(
+        (Number(inv.amount_due) || 0) - (Number(inv.discount_amount) || 0),
+        0
+      );
+      const paidAmt = Number(inv.amount_paid) || 0;
+      if (inv.status !== "waived") {
+        billed += net;
+        balance += Math.max(net - paidAmt, 0);
+      }
+      paid += paidAmt;
+    }
+
+    return {
+      billed: roundCurrency(billed),
+      paid: roundCurrency(paid),
+      balance: roundCurrency(balance),
+    };
+  }, [invoices]);
+
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Total Billed
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight">
+              {formatCurrency(summary.billed)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Total Paid
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight text-emerald-700 dark:text-emerald-400">
+              {formatCurrency(summary.paid)}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Balance Due
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-semibold tracking-tight">
+              {formatCurrency(summary.balance)}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">My Invoices</CardTitle>
+          <CardDescription>
+            Fee statements issued to your student profile.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Invoice #</TableHead>
+                  <TableHead>Fee Head</TableHead>
+                  <TableHead className="text-right">Net Due</TableHead>
+                  <TableHead className="text-right">Paid</TableHead>
+                  <TableHead className="text-right">Balance</TableHead>
+                  <TableHead>Due Date</TableHead>
+                  <TableHead>Status</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {invoices.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={7}
+                      className="h-24 text-center text-muted-foreground"
+                    >
+                      No fee invoices assigned to your account.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  invoices.map((inv) => {
+                    const netDue = roundCurrency(
+                      Math.max(
+                        (Number(inv.amount_due) || 0) -
+                          (Number(inv.discount_amount) || 0),
+                        0
+                      )
+                    );
+                    const paid = roundCurrency(Number(inv.amount_paid) || 0);
+                    const balance = roundCurrency(Math.max(netDue - paid, 0));
+                    const displayStatus: FeeInvoiceStatus =
+                      inv.status !== "waived" &&
+                      inv.status !== "paid" &&
+                      balance > 0 &&
+                      inv.due_date < todayDate
+                        ? "overdue"
+                        : inv.status;
+
+                    return (
+                      <TableRow key={inv.id}>
+                        <TableCell className="font-mono text-xs">
+                          {inv.invoice_number}
+                        </TableCell>
+                        <TableCell className="font-medium">
+                          {inv.fee_structure?.name ?? "—"}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {formatCurrency(netDue)}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {formatCurrency(paid)}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs font-semibold">
+                          {formatCurrency(balance)}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">
+                          {inv.due_date}
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              displayStatus === "overdue"
+                                ? "destructive"
+                                : displayStatus === "paid"
+                                  ? "secondary"
+                                  : "outline"
+                            }
+                            className="capitalize"
+                          >
+                            {displayStatus}
+                          </Badge>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">My Payment Receipts</CardTitle>
+          <CardDescription>
+            View and print receipts for completed fee payments.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Receipt #</TableHead>
+                  <TableHead>Date</TableHead>
+                  <TableHead>Fee Head</TableHead>
+                  <TableHead>Method</TableHead>
+                  <TableHead className="text-right">Amount</TableHead>
+                  <TableHead className="text-right">Receipt</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {payments.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={6}
+                      className="h-24 text-center text-muted-foreground"
+                    >
+                      No payments recorded yet.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  payments.map((payment) => (
+                    <TableRow key={payment.id}>
+                      <TableCell className="font-mono text-xs font-medium">
+                        {payment.receipt_number}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {payment.payment_date}
+                      </TableCell>
+                      <TableCell>
+                        {payment.invoice?.fee_structure?.name ?? "—"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline">
+                          {FEE_PAYMENT_METHOD_LABELS[payment.payment_method]}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs font-semibold">
+                        {formatCurrency(Number(payment.amount))}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setSelectedPayment(payment)}
+                          className="gap-1.5"
+                        >
+                          <FileText className="size-3.5" />
+                          View / Print Receipt
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+
+      <PrintableReceiptDialog
+        payment={selectedPayment}
+        institution={institution}
+        onOpenChange={(open) => {
+          if (!open) setSelectedPayment(null);
+        }}
+      />
+    </div>
+  );
+}
+</file>
+
 <file path="src/components/onboarding/onboarding-form.tsx">
 "use client";
 
@@ -9182,6 +11366,88 @@ export const saveAttendanceSessionSchema = z.object({
 });
 </file>
 
+<file path="src/lib/validations/fees.ts">
+import { z } from "zod";
+
+const uuidSchema = z.string().uuid("Invalid identifier");
+
+export const FEE_PAYMENT_METHODS = [
+  "cash",
+  "upi",
+  "bank_transfer",
+  "card",
+  "cheque",
+] as const;
+
+export const FEE_PAYMENT_METHOD_LABELS: Record<
+  (typeof FEE_PAYMENT_METHODS)[number],
+  string
+> = {
+  cash: "Cash",
+  upi: "UPI",
+  bank_transfer: "Bank Transfer",
+  card: "Card",
+  cheque: "Cheque",
+};
+
+export const feeIdSchema = z.object({
+  id: uuidSchema,
+});
+
+export const feeStructureInputSchema = z.object({
+  academic_year_id: uuidSchema,
+  program_id: uuidSchema,
+  semester: z.coerce
+    .number()
+    .int("Semester must be a whole number")
+    .min(1, "Semester must be at least 1")
+    .max(20, "Semester cannot exceed 20"),
+  name: z
+    .string()
+    .trim()
+    .min(2, "Fee head name must be at least 2 characters")
+    .max(120, "Fee head name is too long"),
+  amount: z.coerce
+    .number()
+    .positive("Amount must be greater than 0")
+    .max(999999999.99, "Amount exceeds maximum allowed limit")
+    .transform((v) => Math.round(v * 100) / 100),
+  due_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Due date must be YYYY-MM-DD"),
+});
+
+export const generateBatchInvoicesSchema = z.object({
+  batch_id: uuidSchema,
+  fee_structure_id: uuidSchema,
+});
+
+export const recordFeePaymentSchema = z.object({
+  invoice_id: uuidSchema,
+  amount: z.coerce
+    .number()
+    .positive("Payment amount must be greater than 0")
+    .max(999999999.99, "Amount exceeds maximum allowed limit")
+    .transform((v) => Math.round(v * 100) / 100),
+  payment_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Payment date must be YYYY-MM-DD"),
+  payment_method: z.enum(FEE_PAYMENT_METHODS),
+  reference_number: z
+    .string()
+    .trim()
+    .max(100, "Reference number must be 100 characters or less")
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  remarks: z
+    .string()
+    .trim()
+    .max(250, "Remarks must be 250 characters or less")
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+});
+</file>
+
 <file path="src/lib/validations/onboarding.ts">
 import { z } from "zod";
 
@@ -9450,6 +11716,24 @@ export function parseCsvRows(input: string): string[][] {
   }
 
   return rows;
+}
+</file>
+
+<file path="src/lib/format.ts">
+const inrFormatter = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+export function formatCurrency(amount: number): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  return inrFormatter.format(safe);
+}
+
+export function roundCurrency(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 </file>
 
@@ -10670,6 +12954,573 @@ CREATE POLICY "Teaching staff and admins can delete attendance records"
   );
 </file>
 
+<file path="supabase/migrations/006_fees_schema.sql">
+-- 006_fees_schema.sql
+-- Universal Multi-Tenant College ERP (UniERP) - Fee Structures, Invoices & Payments
+
+-- ============================================================================
+-- 1. Fee Management Tables
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.fee_structures (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  academic_year_id uuid NOT NULL REFERENCES public.academic_years(id) ON DELETE CASCADE,
+  program_id uuid NOT NULL REFERENCES public.programs(id) ON DELETE CASCADE,
+  semester integer NOT NULL CHECK (semester > 0),
+  name text NOT NULL,
+  amount numeric(12,2) NOT NULL CHECK (amount > 0),
+  due_date date NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT fee_structures_unique_head_key UNIQUE (
+    institution_id,
+    academic_year_id,
+    program_id,
+    semester,
+    name
+  )
+);
+
+CREATE TABLE IF NOT EXISTS public.fee_invoices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  student_id uuid NOT NULL REFERENCES public.students(id) ON DELETE CASCADE,
+  fee_structure_id uuid NOT NULL REFERENCES public.fee_structures(id) ON DELETE RESTRICT,
+  invoice_number text NOT NULL,
+  amount_due numeric(12,2) NOT NULL CHECK (amount_due >= 0),
+  discount_amount numeric(12,2) NOT NULL DEFAULT 0 CHECK (discount_amount >= 0),
+  amount_paid numeric(12,2) NOT NULL DEFAULT 0 CHECK (amount_paid >= 0),
+  due_date date NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (
+    status IN ('pending', 'partial', 'paid', 'overdue', 'waived')
+  ),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT fee_invoices_institution_number_key UNIQUE (institution_id, invoice_number),
+  CONSTRAINT fee_invoices_institution_student_structure_key UNIQUE (
+    institution_id,
+    student_id,
+    fee_structure_id
+  )
+);
+
+CREATE TABLE IF NOT EXISTS public.fee_payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  invoice_id uuid NOT NULL REFERENCES public.fee_invoices(id) ON DELETE CASCADE,
+  student_id uuid NOT NULL REFERENCES public.students(id) ON DELETE CASCADE,
+  receipt_number text NOT NULL,
+  amount numeric(12,2) NOT NULL CHECK (amount > 0),
+  payment_date date NOT NULL DEFAULT CURRENT_DATE,
+  payment_method text NOT NULL CHECK (
+    payment_method IN ('cash', 'upi', 'bank_transfer', 'card', 'cheque')
+  ),
+  reference_number text,
+  remarks text,
+  recorded_by uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT fee_payments_institution_receipt_key UNIQUE (institution_id, receipt_number)
+);
+
+-- ============================================================================
+-- 2. Multi-Tenant Indexes
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_fee_structures_institution_program_year
+  ON public.fee_structures (institution_id, academic_year_id, program_id, semester);
+
+CREATE INDEX IF NOT EXISTS idx_fee_invoices_institution_student
+  ON public.fee_invoices (institution_id, student_id);
+
+CREATE INDEX IF NOT EXISTS idx_fee_invoices_institution_status_due
+  ON public.fee_invoices (institution_id, status, due_date);
+
+CREATE INDEX IF NOT EXISTS idx_fee_payments_institution_date
+  ON public.fee_payments (institution_id, payment_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_fee_payments_institution_invoice
+  ON public.fee_payments (institution_id, invoice_id);
+
+-- ============================================================================
+-- 3. Atomic RPC Functions
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.generate_batch_invoices(
+  p_batch_id uuid,
+  p_fee_structure_id uuid
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_institution_id uuid;
+  v_role public.user_role;
+  v_batch record;
+  v_structure record;
+  v_student record;
+  v_invoice_number text;
+  v_created_count integer := 0;
+  v_skipped_count integer := 0;
+  v_date_prefix text;
+BEGIN
+  v_user_id := auth.uid();
+  v_institution_id := public.get_user_institution_id();
+  v_role := public.get_user_role();
+
+  IF v_user_id IS NULL OR v_institution_id IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF v_role NOT IN ('super_admin', 'principal', 'accountant') THEN
+    RAISE EXCEPTION 'Unauthorized: only super_admin, principal, or accountant can generate invoices';
+  END IF;
+
+  SELECT id, program_id, academic_year_id, semester
+  INTO v_batch
+  FROM public.batches
+  WHERE id = p_batch_id
+    AND institution_id = v_institution_id;
+
+  IF v_batch.id IS NULL THEN
+    RAISE EXCEPTION 'Batch not found for your institution';
+  END IF;
+
+  SELECT id, program_id, academic_year_id, semester, name, amount, due_date
+  INTO v_structure
+  FROM public.fee_structures
+  WHERE id = p_fee_structure_id
+    AND institution_id = v_institution_id;
+
+  IF v_structure.id IS NULL THEN
+    RAISE EXCEPTION 'Fee structure not found for your institution';
+  END IF;
+
+  IF v_batch.program_id <> v_structure.program_id
+    OR v_batch.academic_year_id <> v_structure.academic_year_id
+    OR v_batch.semester <> v_structure.semester THEN
+    RAISE EXCEPTION 'Fee structure does not match the batch academic year, program, and semester';
+  END IF;
+
+  v_date_prefix := to_char(CURRENT_DATE, 'YYYYMMDD');
+
+  FOR v_student IN
+    SELECT id
+    FROM public.students
+    WHERE institution_id = v_institution_id
+      AND batch_id = p_batch_id
+      AND status = 'active'
+    ORDER BY roll_number
+  LOOP
+    IF EXISTS (
+      SELECT 1
+      FROM public.fee_invoices
+      WHERE institution_id = v_institution_id
+        AND student_id = v_student.id
+        AND fee_structure_id = p_fee_structure_id
+    ) THEN
+      v_skipped_count := v_skipped_count + 1;
+      CONTINUE;
+    END IF;
+
+    LOOP
+      v_invoice_number :=
+        'INV-' || v_date_prefix || '-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
+      EXIT WHEN NOT EXISTS (
+        SELECT 1
+        FROM public.fee_invoices
+        WHERE institution_id = v_institution_id
+          AND invoice_number = v_invoice_number
+      );
+    END LOOP;
+
+    INSERT INTO public.fee_invoices (
+      institution_id,
+      student_id,
+      fee_structure_id,
+      invoice_number,
+      amount_due,
+      discount_amount,
+      amount_paid,
+      due_date,
+      status
+    )
+    VALUES (
+      v_institution_id,
+      v_student.id,
+      p_fee_structure_id,
+      v_invoice_number,
+      v_structure.amount,
+      0,
+      0,
+      v_structure.due_date,
+      'pending'
+    );
+
+    v_created_count := v_created_count + 1;
+  END LOOP;
+
+  INSERT INTO public.audit_logs (
+    institution_id,
+    user_id,
+    action,
+    entity_type,
+    entity_id,
+    new_data
+  )
+  VALUES (
+    v_institution_id,
+    v_user_id,
+    'FEE_INVOICES_GENERATED',
+    'fee_structure',
+    p_fee_structure_id,
+    jsonb_build_object(
+      'batch_id', p_batch_id,
+      'fee_structure_id', p_fee_structure_id,
+      'fee_structure_name', v_structure.name,
+      'created_count', v_created_count,
+      'skipped_count', v_skipped_count
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'created_count', v_created_count,
+    'skipped_count', v_skipped_count
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.record_fee_payment(
+  p_invoice_id uuid,
+  p_amount numeric,
+  p_payment_date date,
+  p_payment_method text,
+  p_reference_number text,
+  p_remarks text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_institution_id uuid;
+  v_role public.user_role;
+  v_invoice public.fee_invoices;
+  v_remaining numeric(12,2);
+  v_new_amount_paid numeric(12,2);
+  v_new_remaining numeric(12,2);
+  v_new_status text;
+  v_receipt_number text;
+  v_payment_id uuid;
+  v_payment_date date;
+  v_reference text;
+  v_remarks text;
+BEGIN
+  v_user_id := auth.uid();
+  v_institution_id := public.get_user_institution_id();
+  v_role := public.get_user_role();
+
+  IF v_user_id IS NULL OR v_institution_id IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF v_role NOT IN ('super_admin', 'principal', 'accountant') THEN
+    RAISE EXCEPTION 'Unauthorized: only super_admin, principal, or accountant can record payments';
+  END IF;
+
+  IF p_payment_method NOT IN ('cash', 'upi', 'bank_transfer', 'card', 'cheque') THEN
+    RAISE EXCEPTION 'Invalid payment method: %', coalesce(p_payment_method, 'null');
+  END IF;
+
+  SELECT *
+  INTO v_invoice
+  FROM public.fee_invoices
+  WHERE id = p_invoice_id
+    AND institution_id = v_institution_id
+  FOR UPDATE;
+
+  IF v_invoice.id IS NULL THEN
+    RAISE EXCEPTION 'Invoice not found for your institution';
+  END IF;
+
+  IF v_invoice.status = 'waived' THEN
+    RAISE EXCEPTION 'Cannot record payment for a waived invoice';
+  END IF;
+
+  v_remaining := greatest(
+    v_invoice.amount_due - v_invoice.discount_amount - v_invoice.amount_paid,
+    0
+  );
+
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Payment amount must be greater than zero';
+  END IF;
+
+  IF p_amount > v_remaining THEN
+    RAISE EXCEPTION 'Payment amount (%) exceeds remaining balance (%)', p_amount, v_remaining;
+  END IF;
+
+  v_payment_date := coalesce(p_payment_date, CURRENT_DATE);
+  v_reference := nullif(trim(coalesce(p_reference_number, '')), '');
+  v_remarks := nullif(trim(coalesce(p_remarks, '')), '');
+  v_new_amount_paid := round(v_invoice.amount_paid + p_amount, 2);
+  v_new_remaining := greatest(
+    round(v_invoice.amount_due - v_invoice.discount_amount - v_new_amount_paid, 2),
+    0
+  );
+  v_new_status := CASE WHEN v_new_remaining = 0 THEN 'paid' ELSE 'partial' END;
+
+  LOOP
+    v_receipt_number :=
+      'RCP-' || to_char(v_payment_date, 'YYYYMMDD') || '-' || upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 6));
+    EXIT WHEN NOT EXISTS (
+      SELECT 1
+      FROM public.fee_payments
+      WHERE institution_id = v_institution_id
+        AND receipt_number = v_receipt_number
+    );
+  END LOOP;
+
+  INSERT INTO public.fee_payments (
+    institution_id,
+    invoice_id,
+    student_id,
+    receipt_number,
+    amount,
+    payment_date,
+    payment_method,
+    reference_number,
+    remarks,
+    recorded_by
+  )
+  VALUES (
+    v_institution_id,
+    v_invoice.id,
+    v_invoice.student_id,
+    v_receipt_number,
+    round(p_amount, 2),
+    v_payment_date,
+    p_payment_method,
+    v_reference,
+    v_remarks,
+    v_user_id
+  )
+  RETURNING id INTO v_payment_id;
+
+  UPDATE public.fee_invoices
+  SET amount_paid = v_new_amount_paid,
+      status = v_new_status
+  WHERE id = v_invoice.id;
+
+  INSERT INTO public.audit_logs (
+    institution_id,
+    user_id,
+    action,
+    entity_type,
+    entity_id,
+    new_data
+  )
+  VALUES (
+    v_institution_id,
+    v_user_id,
+    'FEE_PAYMENT_RECORDED',
+    'fee_payment',
+    v_payment_id,
+    jsonb_build_object(
+      'payment_id', v_payment_id,
+      'invoice_id', v_invoice.id,
+      'invoice_number', v_invoice.invoice_number,
+      'student_id', v_invoice.student_id,
+      'receipt_number', v_receipt_number,
+      'amount', round(p_amount, 2),
+      'payment_method', p_payment_method,
+      'payment_date', v_payment_date,
+      'new_status', v_new_status,
+      'remaining_balance', v_new_remaining
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'payment_id', v_payment_id,
+    'receipt_number', v_receipt_number,
+    'new_status', v_new_status,
+    'remaining_balance', v_new_remaining
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.generate_batch_invoices(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.generate_batch_invoices(uuid, uuid) TO authenticated;
+
+REVOKE ALL ON FUNCTION public.record_fee_payment(uuid, numeric, date, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.record_fee_payment(uuid, numeric, date, text, text, text) TO authenticated;
+
+-- ============================================================================
+-- 4. Enable Row-Level Security (RLS)
+-- ============================================================================
+
+ALTER TABLE public.fee_structures ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fee_invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.fee_payments ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================================
+-- 5. RLS Policies
+-- ============================================================================
+
+-- ---- fee_structures ----
+CREATE POLICY "Authenticated users can view own institution fee structures"
+  ON public.fee_structures
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Fee admins can insert fee structures in their institution"
+  ON public.fee_structures
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can update fee structures in their institution"
+  ON public.fee_structures
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can delete fee structures in their institution"
+  ON public.fee_structures
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+-- ---- fee_invoices ----
+CREATE POLICY "Fee admins and owning students can view fee invoices"
+  ON public.fee_invoices
+  FOR SELECT
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND (
+      public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+      OR student_id IN (
+        SELECT id
+        FROM public.students
+        WHERE institution_id = public.get_user_institution_id()
+          AND (
+            profile_id = auth.uid()
+            OR lower(email) = lower((
+              SELECT email
+              FROM public.profiles
+              WHERE id = auth.uid()
+            ))
+          )
+      )
+    )
+  );
+
+CREATE POLICY "Fee admins can insert fee invoices in their institution"
+  ON public.fee_invoices
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can update fee invoices in their institution"
+  ON public.fee_invoices
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can delete fee invoices in their institution"
+  ON public.fee_invoices
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+-- ---- fee_payments ----
+CREATE POLICY "Fee admins and owning students can view fee payments"
+  ON public.fee_payments
+  FOR SELECT
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND (
+      public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+      OR student_id IN (
+        SELECT id
+        FROM public.students
+        WHERE institution_id = public.get_user_institution_id()
+          AND (
+            profile_id = auth.uid()
+            OR lower(email) = lower((
+              SELECT email
+              FROM public.profiles
+              WHERE id = auth.uid()
+            ))
+          )
+      )
+    )
+  );
+
+CREATE POLICY "Fee admins can insert fee payments in their institution"
+  ON public.fee_payments
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can update fee payments in their institution"
+  ON public.fee_payments
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+
+CREATE POLICY "Fee admins can delete fee payments in their institution"
+  ON public.fee_payments
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
+  );
+</file>
+
 <file path=".gitignore">
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
@@ -10849,6 +13700,169 @@ export async function signOutAction() {
   }
 
   redirect("/login");
+}
+</file>
+
+<file path="src/app/globals.css">
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* Professional Slate / Zinc administrative theme */
+:root {
+  --background: oklch(0.985 0.002 247.839);
+  --foreground: oklch(0.141 0.005 285.823);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.141 0.005 285.823);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.141 0.005 285.823);
+  --primary: oklch(0.21 0.034 264.665);
+  --primary-foreground: oklch(0.985 0.002 247.839);
+  --secondary: oklch(0.967 0.003 264.542);
+  --secondary-foreground: oklch(0.21 0.034 264.665);
+  --muted: oklch(0.967 0.003 264.542);
+  --muted-foreground: oklch(0.551 0.027 264.364);
+  --accent: oklch(0.967 0.003 264.542);
+  --accent-foreground: oklch(0.21 0.034 264.665);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.92 0.004 286.32);
+  --input: oklch(0.92 0.004 286.32);
+  --ring: oklch(0.551 0.027 264.364);
+  --chart-1: oklch(0.646 0.222 41.116);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+  --radius: 0.5rem;
+  --sidebar: oklch(0.985 0.002 247.839);
+  --sidebar-foreground: oklch(0.141 0.005 285.823);
+  --sidebar-primary: oklch(0.21 0.034 264.665);
+  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-accent: oklch(0.967 0.003 264.542);
+  --sidebar-accent-foreground: oklch(0.21 0.034 264.665);
+  --sidebar-border: oklch(0.92 0.004 286.32);
+  --sidebar-ring: oklch(0.551 0.027 264.364);
+}
+
+.dark {
+  --background: oklch(0.141 0.005 285.823);
+  --foreground: oklch(0.985 0.002 247.839);
+  --card: oklch(0.183 0.006 285.79);
+  --card-foreground: oklch(0.985 0.002 247.839);
+  --popover: oklch(0.183 0.006 285.79);
+  --popover-foreground: oklch(0.985 0.002 247.839);
+  --primary: oklch(0.928 0.006 264.531);
+  --primary-foreground: oklch(0.21 0.034 264.665);
+  --secondary: oklch(0.274 0.006 286.033);
+  --secondary-foreground: oklch(0.985 0.002 247.839);
+  --muted: oklch(0.274 0.006 286.033);
+  --muted-foreground: oklch(0.705 0.015 286.067);
+  --accent: oklch(0.274 0.006 286.033);
+  --accent-foreground: oklch(0.985 0.002 247.839);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.552 0.016 285.938);
+  --chart-1: oklch(0.488 0.243 264.376);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+  --sidebar: oklch(0.183 0.006 285.79);
+  --sidebar-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-accent: oklch(0.274 0.006 286.033);
+  --sidebar-accent-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.552 0.016 285.938);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .printable-receipt,
+  .printable-receipt * {
+    visibility: visible !important;
+  }
+
+  .printable-receipt {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 2rem !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    box-shadow: none !important;
+    border: none !important;
+    z-index: 9999 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
 }
 </file>
 
@@ -11261,6 +14275,7 @@ import {
   Building,
   Calendar,
   ClipboardCheck,
+  CreditCard,
   GraduationCap,
   Layers,
   UserCheck,
@@ -11276,9 +14291,11 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { getDashboardContext } from "@/lib/auth/session";
+import { formatCurrency, roundCurrency } from "@/lib/format";
 import {
   isAcademicAdminRole,
   isAttendanceMarkerRole,
+  isFeeAdminRole,
   isPeopleAdminRole,
   ROLE_LABELS,
 } from "@/lib/navigation";
@@ -11305,6 +14322,11 @@ async function DashboardOverviewContent() {
     await getDashboardContext();
   const supabase = await createClient();
 
+  const canManageAcademics = isAcademicAdminRole(profile.role);
+  const canManagePeople = isPeopleAdminRole(profile.role);
+  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
+  const canViewFeesSummary = isFeeAdminRole(profile.role);
+
   const [
     departmentsRes,
     programsRes,
@@ -11312,6 +14334,7 @@ async function DashboardOverviewContent() {
     studentsRes,
     facultyRes,
     attendanceRecordsRes,
+    feeInvoicesRes,
   ] = await Promise.all([
     supabase
       .from("departments")
@@ -11337,6 +14360,12 @@ async function DashboardOverviewContent() {
       .from("attendance_records")
       .select("status")
       .eq("institution_id", institution.id),
+    canViewFeesSummary
+      ? supabase
+          .from("fee_invoices")
+          .select("amount_due, discount_amount, amount_paid, status")
+          .eq("institution_id", institution.id)
+      : Promise.resolve({ data: null }),
   ]);
 
   const totalDepartments = departmentsRes.count ?? 0;
@@ -11355,9 +14384,23 @@ async function DashboardOverviewContent() {
       ? `${(Math.round((attendedCount / totalAttendanceRecords) * 1000) / 10).toFixed(1)}%`
       : "N/A";
 
-  const canManageAcademics = isAcademicAdminRole(profile.role);
-  const canManagePeople = isPeopleAdminRole(profile.role);
-  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
+  const feeRows = feeInvoicesRes.data ?? [];
+  let totalCollected = 0;
+  let pendingBalance = 0;
+  for (const inv of feeRows) {
+    totalCollected += Number(inv.amount_paid) || 0;
+    if (inv.status !== "waived") {
+      const remaining = Math.max(
+        (Number(inv.amount_due) || 0) -
+          (Number(inv.discount_amount) || 0) -
+          (Number(inv.amount_paid) || 0),
+        0
+      );
+      pendingBalance += remaining;
+    }
+  }
+  totalCollected = roundCurrency(totalCollected);
+  pendingBalance = roundCurrency(pendingBalance);
 
   const statCards = [
     {
@@ -11415,6 +14458,11 @@ async function DashboardOverviewContent() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          {canViewFeesSummary && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/fees">Fees &amp; Billing</Link>
+            </Button>
+          )}
           {canMarkAttendance && (
             <Button asChild variant="outline" size="sm">
               <Link href="/dashboard/attendance">Attendance</Link>
@@ -11455,6 +14503,45 @@ async function DashboardOverviewContent() {
             </Card>
           );
         })}
+
+        {canViewFeesSummary && (
+          <Card className="sm:col-span-2 lg:col-span-3">
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <div>
+                <CardTitle className="text-sm font-medium text-muted-foreground">
+                  Fee Collection
+                </CardTitle>
+                <CardDescription>
+                  Institution-wide billing and collection summary
+                </CardDescription>
+              </div>
+              <CreditCard className="size-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap gap-8">
+                <div>
+                  <p className="text-xs text-muted-foreground">
+                    Total Collected
+                  </p>
+                  <p className="text-2xl font-semibold tracking-tight text-emerald-700 dark:text-emerald-400">
+                    {formatCurrency(totalCollected)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground">
+                    Pending Balance
+                  </p>
+                  <p className="text-2xl font-semibold tracking-tight">
+                    {formatCurrency(pendingBalance)}
+                  </p>
+                </div>
+              </div>
+              <Button asChild variant="outline" size="sm">
+                <Link href="/dashboard/fees">Open Fee Desk</Link>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
 
         <Card className="sm:col-span-2 lg:col-span-3">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
@@ -11584,6 +14671,12 @@ const ATTENDANCE_MARKER_ROLES: ReadonlySet<UserRole> = new Set([
   "faculty",
 ]);
 
+const FEE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "accountant",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
 }
@@ -11598,6 +14691,10 @@ export function isSubjectAdminRole(role: UserRole): boolean {
 
 export function isAttendanceMarkerRole(role: UserRole): boolean {
   return ATTENDANCE_MARKER_ROLES.has(role);
+}
+
+export function isFeeAdminRole(role: UserRole): boolean {
+  return FEE_ADMIN_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -11627,11 +14724,9 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
   },
   {
     title: "Fees",
-    href: "#fees",
+    href: "/dashboard/fees",
     icon: "fees",
     roles: ["super_admin", "principal", "accountant", "student"],
-    disabled: true,
-    badge: "Soon",
   },
   {
     title: "Audit Logs",
@@ -11841,6 +14936,86 @@ export type AttendanceSessionWithRecords = AttendanceSession & {
     AttendanceRecord,
     "id" | "student_id" | "status" | "remarks"
   >[];
+};
+
+export type FeeInvoiceStatus =
+  | "pending"
+  | "partial"
+  | "paid"
+  | "overdue"
+  | "waived";
+
+export type FeePaymentMethod =
+  | "cash"
+  | "upi"
+  | "bank_transfer"
+  | "card"
+  | "cheque";
+
+export type FeeStructure = {
+  id: string;
+  institution_id: string;
+  academic_year_id: string;
+  program_id: string;
+  semester: number;
+  name: string;
+  amount: number;
+  due_date: string;
+  created_at: string;
+};
+
+export type FeeInvoice = {
+  id: string;
+  institution_id: string;
+  student_id: string;
+  fee_structure_id: string;
+  invoice_number: string;
+  amount_due: number;
+  discount_amount: number;
+  amount_paid: number;
+  due_date: string;
+  status: FeeInvoiceStatus;
+  created_at: string;
+};
+
+export type FeePayment = {
+  id: string;
+  institution_id: string;
+  invoice_id: string;
+  student_id: string;
+  receipt_number: string;
+  amount: number;
+  payment_date: string;
+  payment_method: FeePaymentMethod;
+  reference_number: string | null;
+  remarks: string | null;
+  recorded_by: string;
+  created_at: string;
+};
+
+export type FeeStructureWithRelations = FeeStructure & {
+  academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+};
+
+export type FeeInvoiceWithRelations = FeeInvoice & {
+  student: {
+    id: string;
+    roll_number: string;
+    full_name: string;
+    batch_id: string | null;
+    batch: Pick<Batch, "id" | "name"> | null;
+  } | null;
+  fee_structure: Pick<FeeStructure, "id" | "name" | "semester"> | null;
+};
+
+export type FeePaymentWithRelations = FeePayment & {
+  student: Pick<Student, "id" | "roll_number" | "full_name"> | null;
+  invoice: {
+    id: string;
+    invoice_number: string;
+    fee_structure: Pick<FeeStructure, "id" | "name"> | null;
+  } | null;
 };
 
 export type Database = {
@@ -12340,9 +15515,177 @@ export type Database = {
           },
         ];
       };
+      fee_structures: {
+        Row: FeeStructure;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          academic_year_id: string;
+          program_id: string;
+          semester: number;
+          name: string;
+          amount: number;
+          due_date: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          academic_year_id?: string;
+          program_id?: string;
+          semester?: number;
+          name?: string;
+          amount?: number;
+          due_date?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_structures_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_structures_academic_year_id_fkey";
+            columns: ["academic_year_id"];
+            isOneToOne: false;
+            referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_structures_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      fee_invoices: {
+        Row: FeeInvoice;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          student_id: string;
+          fee_structure_id: string;
+          invoice_number: string;
+          amount_due: number;
+          discount_amount?: number;
+          amount_paid?: number;
+          due_date: string;
+          status?: FeeInvoiceStatus;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          student_id?: string;
+          fee_structure_id?: string;
+          invoice_number?: string;
+          amount_due?: number;
+          discount_amount?: number;
+          amount_paid?: number;
+          due_date?: string;
+          status?: FeeInvoiceStatus;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_invoices_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_invoices_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_invoices_fee_structure_id_fkey";
+            columns: ["fee_structure_id"];
+            isOneToOne: false;
+            referencedRelation: "fee_structures";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      fee_payments: {
+        Row: FeePayment;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          invoice_id: string;
+          student_id: string;
+          receipt_number: string;
+          amount: number;
+          payment_date?: string;
+          payment_method: FeePaymentMethod;
+          reference_number?: string | null;
+          remarks?: string | null;
+          recorded_by: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          invoice_id?: string;
+          student_id?: string;
+          receipt_number?: string;
+          amount?: number;
+          payment_date?: string;
+          payment_method?: FeePaymentMethod;
+          reference_number?: string | null;
+          remarks?: string | null;
+          recorded_by?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_payments_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_invoice_id_fkey";
+            columns: ["invoice_id"];
+            isOneToOne: false;
+            referencedRelation: "fee_invoices";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_recorded_by_fkey";
+            columns: ["recorded_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
+      generate_batch_invoices: {
+        Args: {
+          p_batch_id: string;
+          p_fee_structure_id: string;
+        };
+        Returns: Json;
+      };
       get_user_institution_id: {
         Args: Record<PropertyKey, never>;
         Returns: string | null;
@@ -12360,6 +15703,17 @@ export type Database = {
           p_phone: string;
         };
         Returns: string;
+      };
+      record_fee_payment: {
+        Args: {
+          p_invoice_id: string;
+          p_amount: number;
+          p_payment_date: string;
+          p_payment_method: string;
+          p_reference_number: string | null;
+          p_remarks: string | null;
+        };
+        Returns: Json;
       };
       save_attendance_session: {
         Args: {

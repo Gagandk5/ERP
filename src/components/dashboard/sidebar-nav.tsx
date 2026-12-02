@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import {
   ClipboardCheck,
   CreditCard,
+  FileCheck2,
   GraduationCap,
   LayoutDashboard,
   ShieldAlert,
@@ -20,6 +21,7 @@ const NAV_ICONS: Record<NavIconKey, React.ComponentType<{ className?: string }>>
   academics: GraduationCap,
   people: Users,
   attendance: ClipboardCheck,
+  exams: FileCheck2,
   fees: CreditCard,
   audit: ShieldAlert,
 };

@@ -272,6 +272,49 @@ export type FeePaymentWithRelations = FeePayment & {
   } | null;
 };
 
+export type ExamType = "internal" | "midterm" | "practical" | "final";
+
+export type ExamStatus = "draft" | "published";
+
+export type Exam = {
+  id: string;
+  institution_id: string;
+  academic_year_id: string;
+  program_id: string;
+  semester: number;
+  name: string;
+  exam_type: ExamType;
+  max_marks: number;
+  passing_marks: number;
+  exam_date: string | null;
+  status: ExamStatus;
+  created_at: string;
+};
+
+export type ExamMark = {
+  id: string;
+  institution_id: string;
+  exam_id: string;
+  subject_id: string;
+  student_id: string;
+  marks_obtained: number | null;
+  is_absent: boolean;
+  remarks: string | null;
+  entered_by: string;
+  updated_at: string;
+  created_at: string;
+};
+
+export type ExamWithRelations = Exam & {
+  academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+};
+
+export type ExamMarkWithRelations = ExamMark & {
+  subject: Pick<Subject, "id" | "code" | "name" | "credits"> | null;
+  student: Pick<Student, "id" | "roll_number" | "full_name" | "batch_id"> | null;
+};
+
 export type Database = {
   public: {
     Tables: {
@@ -930,6 +973,126 @@ export type Database = {
           },
         ];
       };
+      exams: {
+        Row: Exam;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          academic_year_id: string;
+          program_id: string;
+          semester: number;
+          name: string;
+          exam_type: ExamType;
+          max_marks: number;
+          passing_marks: number;
+          exam_date?: string | null;
+          status?: ExamStatus;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          academic_year_id?: string;
+          program_id?: string;
+          semester?: number;
+          name?: string;
+          exam_type?: ExamType;
+          max_marks?: number;
+          passing_marks?: number;
+          exam_date?: string | null;
+          status?: ExamStatus;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exams_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exams_academic_year_id_fkey";
+            columns: ["academic_year_id"];
+            isOneToOne: false;
+            referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exams_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      exam_marks: {
+        Row: ExamMark;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          exam_id: string;
+          subject_id: string;
+          student_id: string;
+          marks_obtained?: number | null;
+          is_absent?: boolean;
+          remarks?: string | null;
+          entered_by: string;
+          updated_at?: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          exam_id?: string;
+          subject_id?: string;
+          student_id?: string;
+          marks_obtained?: number | null;
+          is_absent?: boolean;
+          remarks?: string | null;
+          entered_by?: string;
+          updated_at?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_marks_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_marks_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_marks_subject_id_fkey";
+            columns: ["subject_id"];
+            isOneToOne: false;
+            referencedRelation: "subjects";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_marks_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_marks_entered_by_fkey";
+            columns: ["entered_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
@@ -977,6 +1140,15 @@ export type Database = {
           p_period_number: number;
           p_topic: string | null;
           p_records: Json;
+        };
+        Returns: Json;
+      };
+      save_exam_marks: {
+        Args: {
+          p_exam_id: string;
+          p_subject_id: string;
+          p_batch_id: string;
+          p_entries: Json;
         };
         Returns: Json;
       };

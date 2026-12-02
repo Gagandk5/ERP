@@ -136,11 +136,14 @@
   }
 
   .printable-receipt,
-  .printable-receipt * {
+  .printable-receipt *,
+  .printable-grade-sheet,
+  .printable-grade-sheet * {
     visibility: visible !important;
   }
 
-  .printable-receipt {
+  .printable-receipt,
+  .printable-grade-sheet {
     position: fixed !important;
     inset: 0 !important;
     width: 100% !important;

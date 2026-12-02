@@ -354,6 +354,16 @@ export type Database = {
         Args: Record<PropertyKey, never>;
         Returns: UserRole | null;
       };
+      onboard_institution: {
+        Args: {
+          p_institution_name: string;
+          p_institution_code: string;
+          p_affiliation: string;
+          p_full_name: string;
+          p_phone: string;
+        };
+        Returns: string;
+      };
       set_current_academic_year: {
         Args: {
           p_academic_year_id: string;

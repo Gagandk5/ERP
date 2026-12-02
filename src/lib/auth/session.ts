@@ -18,7 +18,7 @@ export const getDashboardContext = cache(async (): Promise<DashboardContext> => 
     !process.env.NEXT_PUBLIC_SUPABASE_URL ||
     !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
   ) {
-    redirect("/");
+    redirect("/login");
   }
 
   const supabase = await createClient();
@@ -27,17 +27,21 @@ export const getDashboardContext = cache(async (): Promise<DashboardContext> => 
   } = await supabase.auth.getUser();
 
   if (!user) {
-    redirect("/");
+    redirect("/login");
   }
 
   const { data: profile } = await supabase
     .from("profiles")
     .select("*")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
 
-  if (!profile || !profile.is_active) {
-    redirect("/");
+  if (!profile) {
+    redirect("/onboarding");
+  }
+
+  if (!profile.is_active) {
+    redirect("/login");
   }
 
   const [{ data: institution }, { data: activeAcademicYear }] =
@@ -56,7 +60,7 @@ export const getDashboardContext = cache(async (): Promise<DashboardContext> => 
     ]);
 
   if (!institution) {
-    redirect("/");
+    redirect("/login");
   }
 
   return {

@@ -1,9 +1,12 @@
+import Link from "next/link";
 import { CheckCircle2, Database, ShieldCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
   CardDescription,
+  CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -24,7 +27,7 @@ const FOUNDATION_CHECKS = [
   },
   {
     label: "Multi-Tenant Schema & RLS",
-    detail: "institutions, profiles, and immutable audit_logs with tenant isolation",
+    detail: "institutions, profiles, academics, and immutable audit_logs",
     status: "Ready",
     icon: Database,
   },
@@ -96,6 +99,17 @@ export default function Home() {
             </span>
           </div>
         </CardContent>
+
+        <Separator />
+
+        <CardFooter className="flex flex-col gap-2.5 pt-6 sm:flex-row">
+          <Button asChild className="w-full sm:flex-1">
+            <Link href="/login">Sign In</Link>
+          </Button>
+          <Button asChild variant="outline" className="w-full sm:flex-1">
+            <Link href="/register">Register Your College</Link>
+          </Button>
+        </CardFooter>
       </Card>
     </main>
   );

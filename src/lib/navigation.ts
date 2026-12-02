@@ -31,8 +31,18 @@ const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
   "principal",
 ]);
 
+const PEOPLE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
+}
+
+export function isPeopleAdminRole(role: UserRole): boolean {
+  return PEOPLE_ADMIN_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -50,11 +60,9 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
   },
   {
     title: "People",
-    href: "#people",
+    href: "/dashboard/people",
     icon: "people",
     roles: ["super_admin", "principal", "hod"],
-    disabled: true,
-    badge: "Soon",
   },
   {
     title: "Attendance",

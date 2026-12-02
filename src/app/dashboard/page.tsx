@@ -6,6 +6,8 @@ import {
   Calendar,
   GraduationCap,
   Layers,
+  UserCheck,
+  Users,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,15 +19,19 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { getDashboardContext } from "@/lib/auth/session";
-import { isAcademicAdminRole, ROLE_LABELS } from "@/lib/navigation";
+import {
+  isAcademicAdminRole,
+  isPeopleAdminRole,
+  ROLE_LABELS,
+} from "@/lib/navigation";
 import { createClient } from "@/lib/supabase/server";
 
 function OverviewSkeleton() {
   return (
     <div className="space-y-6">
       <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {Array.from({ length: 4 }).map((_, i) => (
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
           <div
             key={i}
             className="h-32 animate-pulse rounded-xl border border-border bg-card"
@@ -41,27 +47,51 @@ async function DashboardOverviewContent() {
     await getDashboardContext();
   const supabase = await createClient();
 
-  const [departmentsRes, programsRes, batchesRes] = await Promise.all([
-    supabase
-      .from("departments")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-    supabase
-      .from("programs")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-    supabase
-      .from("batches")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-  ]);
+  const [departmentsRes, programsRes, batchesRes, studentsRes, facultyRes] =
+    await Promise.all([
+      supabase
+        .from("departments")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("programs")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("batches")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("students")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("faculty")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+    ]);
 
   const totalDepartments = departmentsRes.count ?? 0;
   const totalPrograms = programsRes.count ?? 0;
   const totalBatches = batchesRes.count ?? 0;
+  const totalStudents = studentsRes.count ?? 0;
+  const totalFaculty = facultyRes.count ?? 0;
   const canManageAcademics = isAcademicAdminRole(profile.role);
+  const canManagePeople = isPeopleAdminRole(profile.role);
 
   const statCards = [
+    {
+      title: "Total Students",
+      value: String(totalStudents),
+      subtitle: "Enrolled student records",
+      icon: Users,
+    },
+    {
+      title: "Total Faculty",
+      value: String(totalFaculty),
+      subtitle: "Teaching staff profiles",
+      icon: UserCheck,
+    },
     {
       title: "Total Departments",
       value: String(totalDepartments),
@@ -95,14 +125,21 @@ async function DashboardOverviewContent() {
           </p>
         </div>
 
-        {canManageAcademics && (
-          <Button asChild size="sm">
-            <Link href="/dashboard/academics">Configure Academics</Link>
-          </Button>
-        )}
+        <div className="flex flex-wrap gap-2">
+          {canManagePeople && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/people">People Directory</Link>
+            </Button>
+          )}
+          {canManageAcademics && (
+            <Button asChild size="sm">
+              <Link href="/dashboard/academics">Configure Academics</Link>
+            </Button>
+          )}
+        </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {statCards.map((stat) => {
           const Icon = stat.icon;
           return (
@@ -148,7 +185,8 @@ async function DashboardOverviewContent() {
                   </Badge>
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {activeAcademicYear.start_date} to {activeAcademicYear.end_date}
+                  {activeAcademicYear.start_date} to{" "}
+                  {activeAcademicYear.end_date}
                 </p>
               </>
             ) : (

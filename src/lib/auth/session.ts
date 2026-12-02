@@ -1,0 +1,67 @@
+import { cache } from "react";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type { AcademicYear, Institution, Profile } from "@/types";
+
+export interface DashboardContext {
+  profile: Profile;
+  institution: Institution;
+  activeAcademicYear: AcademicYear | null;
+}
+
+/**
+ * Loads the authenticated user's profile, institution, and active academic year
+ * for dashboard routes. Deduplicated per request via React cache().
+ */
+export const getDashboardContext = cache(async (): Promise<DashboardContext> => {
+  if (
+    !process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  ) {
+    redirect("/");
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/");
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    redirect("/");
+  }
+
+  const [{ data: institution }, { data: activeAcademicYear }] =
+    await Promise.all([
+      supabase
+        .from("institutions")
+        .select("*")
+        .eq("id", profile.institution_id)
+        .single(),
+      supabase
+        .from("academic_years")
+        .select("*")
+        .eq("institution_id", profile.institution_id)
+        .eq("is_current", true)
+        .maybeSingle(),
+    ]);
+
+  if (!institution) {
+    redirect("/");
+  }
+
+  return {
+    profile,
+    institution,
+    activeAcademicYear: activeAcademicYear ?? null,
+  };
+});

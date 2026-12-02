@@ -14,12 +14,12 @@ export type UserRole =
   | "accountant"
   | "student";
 
-export interface InstitutionSettings {
+export type InstitutionSettings = {
   min_attendance_percentage?: number;
   [key: string]: Json | undefined;
-}
+};
 
-export interface Institution {
+export type Institution = {
   id: string;
   name: string;
   code: string;
@@ -28,9 +28,9 @@ export interface Institution {
   affiliation_university: string | null;
   settings: InstitutionSettings;
   created_at: string;
-}
+};
 
-export interface Profile {
+export type Profile = {
   id: string;
   institution_id: string;
   full_name: string;
@@ -39,9 +39,9 @@ export interface Profile {
   role: UserRole;
   is_active: boolean;
   created_at: string;
-}
+};
 
-export interface AuditLog {
+export type AuditLog = {
   id: string;
   institution_id: string;
   user_id: string;
@@ -51,9 +51,59 @@ export interface AuditLog {
   old_data: Json | null;
   new_data: Json | null;
   created_at: string;
-}
+};
 
-export interface Database {
+export type AcademicYear = {
+  id: string;
+  institution_id: string;
+  name: string;
+  start_date: string;
+  end_date: string;
+  is_current: boolean;
+  created_at: string;
+};
+
+export type Department = {
+  id: string;
+  institution_id: string;
+  name: string;
+  code: string;
+  hod_id: string | null;
+  created_at: string;
+};
+
+export type Program = {
+  id: string;
+  institution_id: string;
+  department_id: string;
+  name: string;
+  code: string;
+  duration_years: number;
+  total_semesters: number;
+  created_at: string;
+};
+
+export type Batch = {
+  id: string;
+  institution_id: string;
+  program_id: string;
+  academic_year_id: string;
+  semester: number;
+  section: string;
+  name: string;
+  created_at: string;
+};
+
+export type ProgramWithDepartment = Program & {
+  department: Pick<Department, "id" | "name" | "code"> | null;
+};
+
+export type BatchWithRelations = Batch & {
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+  academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+};
+
+export type Database = {
   public: {
     Tables: {
       institutions: {
@@ -125,7 +175,7 @@ export interface Database {
           new_data?: Json | null;
           created_at?: string;
         };
-        Update: never;
+        Update: Record<string, never>;
         Relationships: [
           {
             foreignKeyName: "audit_logs_institution_id_fkey";
@@ -143,6 +193,156 @@ export interface Database {
           },
         ];
       };
+      academic_years: {
+        Row: AcademicYear;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          name: string;
+          start_date: string;
+          end_date: string;
+          is_current?: boolean;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          name?: string;
+          start_date?: string;
+          end_date?: string;
+          is_current?: boolean;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "academic_years_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      departments: {
+        Row: Department;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          name: string;
+          code: string;
+          hod_id?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          name?: string;
+          code?: string;
+          hod_id?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "departments_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "departments_hod_id_fkey";
+            columns: ["hod_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      programs: {
+        Row: Program;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          department_id: string;
+          name: string;
+          code: string;
+          duration_years: number;
+          total_semesters: number;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          department_id?: string;
+          name?: string;
+          code?: string;
+          duration_years?: number;
+          total_semesters?: number;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "programs_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "programs_department_id_fkey";
+            columns: ["department_id"];
+            isOneToOne: false;
+            referencedRelation: "departments";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      batches: {
+        Row: Batch;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          program_id: string;
+          academic_year_id: string;
+          semester: number;
+          section: string;
+          name: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          program_id?: string;
+          academic_year_id?: string;
+          semester?: number;
+          section?: string;
+          name?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "batches_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "batches_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "batches_academic_year_id_fkey";
+            columns: ["academic_year_id"];
+            isOneToOne: false;
+            referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
@@ -154,10 +354,16 @@ export interface Database {
         Args: Record<PropertyKey, never>;
         Returns: UserRole | null;
       };
+      set_current_academic_year: {
+        Args: {
+          p_academic_year_id: string;
+        };
+        Returns: AcademicYear;
+      };
     };
     Enums: {
       user_role: UserRole;
     };
     CompositeTypes: Record<string, never>;
   };
-}
+};

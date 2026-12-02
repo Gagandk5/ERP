@@ -1,0 +1,87 @@
+import type { UserRole } from "@/types";
+
+export type NavIconKey =
+  | "overview"
+  | "academics"
+  | "people"
+  | "attendance"
+  | "fees"
+  | "audit";
+
+export interface DashboardNavItem {
+  title: string;
+  href: string;
+  icon: NavIconKey;
+  roles: readonly UserRole[];
+  disabled?: boolean;
+  badge?: string;
+}
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: "Super Admin",
+  principal: "Principal",
+  hod: "HOD",
+  faculty: "Faculty",
+  accountant: "Accountant",
+  student: "Student",
+};
+
+const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+]);
+
+export function isAcademicAdminRole(role: UserRole): boolean {
+  return ACADEMIC_ADMIN_ROLES.has(role);
+}
+
+export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
+  {
+    title: "Overview",
+    href: "/dashboard",
+    icon: "overview",
+    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
+  },
+  {
+    title: "Academics",
+    href: "/dashboard/academics",
+    icon: "academics",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "People",
+    href: "#people",
+    icon: "people",
+    roles: ["super_admin", "principal", "hod"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Attendance",
+    href: "#attendance",
+    icon: "attendance",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Fees",
+    href: "#fees",
+    icon: "fees",
+    roles: ["super_admin", "principal", "accountant", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Audit Logs",
+    href: "#audit-logs",
+    icon: "audit",
+    roles: ["super_admin", "principal"],
+    disabled: true,
+    badge: "Soon",
+  },
+];
+
+export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
+  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
+}

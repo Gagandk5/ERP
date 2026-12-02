@@ -1,0 +1,5731 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+public/
+  file.svg
+  globe.svg
+  next.svg
+  vercel.svg
+  window.svg
+src/
+  app/
+    dashboard/
+      academics/
+        actions.ts
+        page.tsx
+      actions.ts
+      layout.tsx
+      page.tsx
+    favicon.ico
+    globals.css
+    layout.tsx
+    page.tsx
+  components/
+    academics/
+      academic-years-tab.tsx
+      academics-tabs.tsx
+      batches-tab.tsx
+      confirm-delete-dialog.tsx
+      departments-tab.tsx
+      programs-tab.tsx
+    dashboard/
+      dashboard-shell.tsx
+      sidebar-nav.tsx
+    ui/
+      badge.tsx
+      button.tsx
+      card.tsx
+      dialog.tsx
+      input.tsx
+      label.tsx
+      select.tsx
+      separator.tsx
+      sheet.tsx
+      sonner.tsx
+      table.tsx
+      tabs.tsx
+  lib/
+    auth/
+      session.ts
+    supabase/
+      client.ts
+      middleware.ts
+      server.ts
+    validations/
+      academics.ts
+    navigation.ts
+    utils.ts
+  types/
+    database.ts
+    index.ts
+  proxy.ts
+supabase/
+  migrations/
+    001_initial_schema.sql
+    003_academics_schema.sql
+.env.local.example
+.gitignore
+AGENTS.md
+components.json
+eslint.config.mjs
+next.config.ts
+package.json
+README.md
+tsconfig.json
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/app/dashboard/academics/actions.ts">
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { isAcademicAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import {
+  createAcademicYearSchema,
+  createBatchSchema,
+  departmentInputSchema,
+  idSchema,
+  programInputSchema,
+  updateDepartmentSchema,
+  updateProgramSchema,
+} from "@/lib/validations/academics";
+import type { Json, Profile } from "@/types";
+
+export interface ActionResult<T = undefined> {
+  ok: boolean;
+  message: string;
+  data?: T;
+}
+
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>;
+
+interface AdminContext {
+  supabase: SupabaseServerClient;
+  profile: Profile;
+}
+
+async function requireAcademicAdmin(): Promise<
+  { ok: true; ctx: AdminContext } | { ok: false; message: string }
+> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { ok: false, message: "Authentication required." };
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, message: "Active profile not found." };
+  }
+
+  if (!isAcademicAdminRole(profile.role)) {
+    return {
+      ok: false,
+      message: "Only Principals and Super Admins can modify academic structure.",
+    };
+  }
+
+  return { ok: true, ctx: { supabase, profile } };
+}
+
+async function recordAuditLog(
+  ctx: AdminContext,
+  params: {
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    old_data?: Json | null;
+    new_data?: Json | null;
+  }
+) {
+  await ctx.supabase.from("audit_logs").insert({
+    institution_id: ctx.profile.institution_id,
+    user_id: ctx.profile.id,
+    action: params.action,
+    entity_type: params.entity_type,
+    entity_id: params.entity_id,
+    old_data: params.old_data ?? null,
+    new_data: params.new_data ?? null,
+  });
+}
+
+function mapPgError(
+  error: { code?: string; message?: string },
+  duplicateMessage: string
+): string {
+  if (error.code === "23505") {
+    return duplicateMessage;
+  }
+  if (error.code === "23503") {
+    return "Referenced record does not exist or has dependent items.";
+  }
+  return error.message || "Operation failed. Please try again.";
+}
+
+function revalidateAcademicPaths() {
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/academics");
+}
+
+// ============================================================================
+// Academic Years
+// ============================================================================
+
+export async function createAcademicYearAction(input: {
+  name: string;
+  start_date: string;
+  end_date: string;
+  is_current?: boolean;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = createAcademicYearSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid academic year data.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { name, start_date, end_date, is_current } = parsed.data;
+
+  const { data: inserted, error } = await supabase
+    .from("academic_years")
+    .insert({
+      institution_id: profile.institution_id,
+      name,
+      start_date,
+      end_date,
+      is_current: false,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "An academic year with this name already exists."
+      ),
+    };
+  }
+
+  let finalRow = inserted;
+  if (is_current) {
+    const { data: switched, error: rpcError } = await supabase.rpc(
+      "set_current_academic_year",
+      { p_academic_year_id: inserted.id }
+    );
+    if (rpcError) {
+      return {
+        ok: false,
+        message: rpcError.message || "Created year, but failed to set as current.",
+      };
+    }
+    if (switched) {
+      finalRow = switched;
+    }
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "academic_year",
+    entity_id: finalRow.id,
+    new_data: finalRow as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Academic year "${finalRow.name}" created.` };
+}
+
+export async function setCurrentAcademicYearAction(input: {
+  id: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = idSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid academic year ID." };
+  }
+
+  const { supabase } = auth.ctx;
+  const { data: updated, error } = await supabase.rpc(
+    "set_current_academic_year",
+    { p_academic_year_id: parsed.data.id }
+  );
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: error?.message ?? "Failed to update active academic year.",
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "set_current",
+    entity_type: "academic_year",
+    entity_id: updated.id,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return {
+    ok: true,
+    message: `"${updated.name}" is now the active academic year.`,
+  };
+}
+
+export async function deleteAcademicYearAction(input: {
+  id: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = idSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid academic year ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("academic_years")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Academic year not found." };
+  }
+
+  const { error } = await supabase
+    .from("academic_years")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete academic year."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "academic_year",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Academic year "${existing.name}" deleted.` };
+}
+
+// ============================================================================
+// Departments
+// ============================================================================
+
+export async function createDepartmentAction(input: {
+  name: string;
+  code: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = departmentInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid department details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: inserted, error } = await supabase
+    .from("departments")
+    .insert({
+      institution_id: profile.institution_id,
+      name: parsed.data.name,
+      code: parsed.data.code,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A department with this code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "department",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Department "${inserted.name}" created.` };
+}
+
+export async function updateDepartmentAction(input: {
+  id: string;
+  name: string;
+  code: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = updateDepartmentSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid department details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("departments")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Department not found." };
+  }
+
+  const { data: updated, error } = await supabase
+    .from("departments")
+    .update({
+      name: parsed.data.name,
+      code: parsed.data.code,
+    })
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id)
+    .select("*")
+    .single();
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A department with this code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "update",
+    entity_type: "department",
+    entity_id: updated.id,
+    old_data: existing as unknown as Json,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Department "${updated.name}" updated.` };
+}
+
+export async function deleteDepartmentAction(input: {
+  id: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = idSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid department ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("departments")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Department not found." };
+  }
+
+  const { error } = await supabase
+    .from("departments")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete department."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "department",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Department "${existing.name}" deleted.` };
+}
+
+// ============================================================================
+// Programs
+// ============================================================================
+
+export async function createProgramAction(input: {
+  department_id: string;
+  name: string;
+  code: string;
+  duration_years: number | string;
+  total_semesters: number | string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = programInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid program details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: department } = await supabase
+    .from("departments")
+    .select("id")
+    .eq("id", parsed.data.department_id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!department) {
+    return { ok: false, message: "Selected department not found." };
+  }
+
+  const { data: inserted, error } = await supabase
+    .from("programs")
+    .insert({
+      institution_id: profile.institution_id,
+      department_id: parsed.data.department_id,
+      name: parsed.data.name,
+      code: parsed.data.code,
+      duration_years: parsed.data.duration_years,
+      total_semesters: parsed.data.total_semesters,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A program with this code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "program",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Program "${inserted.name}" created.` };
+}
+
+export async function updateProgramAction(input: {
+  id: string;
+  department_id: string;
+  name: string;
+  code: string;
+  duration_years: number | string;
+  total_semesters: number | string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = updateProgramSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid program details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const [{ data: existing }, { data: department }] = await Promise.all([
+    supabase
+      .from("programs")
+      .select("*")
+      .eq("id", parsed.data.id)
+      .eq("institution_id", profile.institution_id)
+      .single(),
+    supabase
+      .from("departments")
+      .select("id")
+      .eq("id", parsed.data.department_id)
+      .eq("institution_id", profile.institution_id)
+      .single(),
+  ]);
+
+  if (!existing) {
+    return { ok: false, message: "Program not found." };
+  }
+
+  if (!department) {
+    return { ok: false, message: "Selected department not found." };
+  }
+
+  const { data: updated, error } = await supabase
+    .from("programs")
+    .update({
+      department_id: parsed.data.department_id,
+      name: parsed.data.name,
+      code: parsed.data.code,
+      duration_years: parsed.data.duration_years,
+      total_semesters: parsed.data.total_semesters,
+    })
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id)
+    .select("*")
+    .single();
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A program with this code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "update",
+    entity_type: "program",
+    entity_id: updated.id,
+    old_data: existing as unknown as Json,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Program "${updated.name}" updated.` };
+}
+
+export async function deleteProgramAction(input: {
+  id: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = idSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid program ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("programs")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Program not found." };
+  }
+
+  const { error } = await supabase
+    .from("programs")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete program."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "program",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Program "${existing.name}" deleted.` };
+}
+
+// ============================================================================
+// Batches / Sections
+// ============================================================================
+
+export async function createBatchAction(input: {
+  program_id: string;
+  academic_year_id: string;
+  semester: number | string;
+  section: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = createBatchSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid batch details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const [{ data: program }, { data: academicYear }] = await Promise.all([
+    supabase
+      .from("programs")
+      .select("id, code, total_semesters")
+      .eq("id", parsed.data.program_id)
+      .eq("institution_id", profile.institution_id)
+      .single(),
+    supabase
+      .from("academic_years")
+      .select("id")
+      .eq("id", parsed.data.academic_year_id)
+      .eq("institution_id", profile.institution_id)
+      .single(),
+  ]);
+
+  if (!program) {
+    return { ok: false, message: "Selected program not found." };
+  }
+
+  if (!academicYear) {
+    return { ok: false, message: "Selected academic year not found." };
+  }
+
+  if (parsed.data.semester > program.total_semesters) {
+    return {
+      ok: false,
+      message: `Semester cannot exceed ${program.total_semesters} for ${program.code}.`,
+    };
+  }
+
+  const generatedName = `${program.code} - Sem ${parsed.data.semester} - Sec ${parsed.data.section}`;
+
+  const { data: inserted, error } = await supabase
+    .from("batches")
+    .insert({
+      institution_id: profile.institution_id,
+      program_id: parsed.data.program_id,
+      academic_year_id: parsed.data.academic_year_id,
+      semester: parsed.data.semester,
+      section: parsed.data.section,
+      name: generatedName,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "This batch/section already exists for the selected program and academic year."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "batch",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Batch "${inserted.name}" created.` };
+}
+
+export async function deleteBatchAction(input: {
+  id: string;
+}): Promise<ActionResult> {
+  const auth = await requireAcademicAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = idSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid batch ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("batches")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Batch not found." };
+  }
+
+  const { error } = await supabase
+    .from("batches")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete batch."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "batch",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateAcademicPaths();
+  return { ok: true, message: `Batch "${existing.name}" deleted.` };
+}
+</file>
+
+<file path="src/app/dashboard/academics/page.tsx">
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { AcademicsTabs } from "@/components/academics/academics-tabs";
+import { getDashboardContext } from "@/lib/auth/session";
+import { isAcademicAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type { BatchWithRelations, ProgramWithDepartment } from "@/types";
+
+function AcademicsSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-64 animate-pulse rounded-md bg-muted" />
+      <div className="h-10 w-96 animate-pulse rounded-md bg-muted" />
+      <div className="h-64 animate-pulse rounded-lg border border-border bg-card" />
+    </div>
+  );
+}
+
+async function AcademicsContent() {
+  const { profile, institution } = await getDashboardContext();
+
+  if (profile.role === "accountant") {
+    redirect("/dashboard");
+  }
+
+  const canManage = isAcademicAdminRole(profile.role);
+  const supabase = await createClient();
+
+  const [yearsRes, deptsRes, programsRes, batchesRes] = await Promise.all([
+    supabase
+      .from("academic_years")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .order("start_date", { ascending: false }),
+    supabase
+      .from("departments")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .order("name", { ascending: true }),
+    supabase
+      .from("programs")
+      .select("*, department:departments(id, name, code)")
+      .eq("institution_id", institution.id)
+      .order("name", { ascending: true }),
+    supabase
+      .from("batches")
+      .select(
+        "*, program:programs(id, name, code, total_semesters), academic_year:academic_years(id, name, is_current)"
+      )
+      .eq("institution_id", institution.id)
+      .order("created_at", { ascending: false }),
+  ]);
+
+  const academicYears = yearsRes.data ?? [];
+  const departments = deptsRes.data ?? [];
+  const programs = (programsRes.data ?? []) as ProgramWithDepartment[];
+  const batches = (batchesRes.data ?? []) as BatchWithRelations[];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          Academic Structure
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          Configure academic years, departments, programs, and batches for{" "}
+          {institution.name}.
+        </p>
+      </div>
+
+      <AcademicsTabs
+        academicYears={academicYears}
+        departments={departments}
+        programs={programs}
+        batches={batches}
+        canManage={canManage}
+      />
+    </div>
+  );
+}
+
+export default function AcademicsPage() {
+  return (
+    <Suspense fallback={<AcademicsSkeleton />}>
+      <AcademicsContent />
+    </Suspense>
+  );
+}
+</file>
+
+<file path="src/app/dashboard/actions.ts">
+"use server";
+
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+export async function signOutAction() {
+  if (
+    process.env.NEXT_PUBLIC_SUPABASE_URL &&
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  ) {
+    const supabase = await createClient();
+    await supabase.auth.signOut();
+  }
+
+  redirect("/");
+}
+</file>
+
+<file path="src/app/dashboard/layout.tsx">
+import { Suspense } from "react";
+import { DashboardShell } from "@/components/dashboard/dashboard-shell";
+import { getDashboardContext } from "@/lib/auth/session";
+
+function DashboardShellSkeleton() {
+  return (
+    <div className="min-h-screen bg-background md:pl-64">
+      <div className="h-16 border-b border-border bg-card px-6" />
+      <div className="p-6">
+        <div className="h-8 w-48 animate-pulse rounded-md bg-muted" />
+      </div>
+    </div>
+  );
+}
+
+async function AuthenticatedDashboardLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  const { profile, institution, activeAcademicYear } =
+    await getDashboardContext();
+
+  return (
+    <DashboardShell
+      profile={profile}
+      institution={institution}
+      activeAcademicYear={activeAcademicYear}
+    >
+      {children}
+    </DashboardShell>
+  );
+}
+
+export default function DashboardLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return (
+    <Suspense fallback={<DashboardShellSkeleton />}>
+      <AuthenticatedDashboardLayout>{children}</AuthenticatedDashboardLayout>
+    </Suspense>
+  );
+}
+</file>
+
+<file path="src/app/dashboard/page.tsx">
+import { Suspense } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Building,
+  Calendar,
+  GraduationCap,
+  Layers,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { getDashboardContext } from "@/lib/auth/session";
+import { isAcademicAdminRole, ROLE_LABELS } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+function OverviewSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-32 animate-pulse rounded-xl border border-border bg-card"
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+async function DashboardOverviewContent() {
+  const { profile, institution, activeAcademicYear } =
+    await getDashboardContext();
+  const supabase = await createClient();
+
+  const [departmentsRes, programsRes, batchesRes] = await Promise.all([
+    supabase
+      .from("departments")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("programs")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("batches")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+  ]);
+
+  const totalDepartments = departmentsRes.count ?? 0;
+  const totalPrograms = programsRes.count ?? 0;
+  const totalBatches = batchesRes.count ?? 0;
+  const canManageAcademics = isAcademicAdminRole(profile.role);
+
+  const statCards = [
+    {
+      title: "Total Departments",
+      value: String(totalDepartments),
+      subtitle: "Configured academic departments",
+      icon: Building,
+    },
+    {
+      title: "Total Programs",
+      value: String(totalPrograms),
+      subtitle: "Degree & diploma offerings",
+      icon: GraduationCap,
+    },
+    {
+      title: "Total Batches",
+      value: String(totalBatches),
+      subtitle: "Active & historical sections",
+      icon: Layers,
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Institution Overview
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Signed in as {profile.full_name} ({ROLE_LABELS[profile.role]}) ·{" "}
+            {institution.name}
+          </p>
+        </div>
+
+        {canManageAcademics && (
+          <Button asChild size="sm">
+            <Link href="/dashboard/academics">Configure Academics</Link>
+          </Button>
+        )}
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {statCards.map((stat) => {
+          const Icon = stat.icon;
+          return (
+            <Card key={stat.title}>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground">
+                  {stat.title}
+                </CardTitle>
+                <Icon className="size-4 text-muted-foreground" />
+              </CardHeader>
+              <CardContent>
+                <div className="text-2xl font-semibold tracking-tight">
+                  {stat.value}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {stat.subtitle}
+                </p>
+              </CardContent>
+            </Card>
+          );
+        })}
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Active Academic Year
+            </CardTitle>
+            {activeAcademicYear ? (
+              <Calendar className="size-4 text-muted-foreground" />
+            ) : (
+              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            )}
+          </CardHeader>
+          <CardContent>
+            {activeAcademicYear ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl font-semibold tracking-tight">
+                    {activeAcademicYear.name}
+                  </span>
+                  <Badge variant="secondary" className="text-xs">
+                    Current
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {activeAcademicYear.start_date} to {activeAcademicYear.end_date}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
+                  No Active Year
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Set a current academic year in Academics.
+                </p>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Academic Configuration</CardTitle>
+          <CardDescription>
+            Manage academic years, departments, programs, and batches for{" "}
+            {institution.name}.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4">
+          <div className="text-sm text-muted-foreground">
+            {canManageAcademics
+              ? "You have administrative permissions to configure academic structure and switch the active academic year."
+              : "You have read-only access to the institution's academic structure."}
+          </div>
+          <Button asChild variant="outline" size="sm">
+            <Link href="/dashboard/academics">
+              {canManageAcademics ? "Manage Academics" : "View Academics"}
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense fallback={<OverviewSkeleton />}>
+      <DashboardOverviewContent />
+    </Suspense>
+  );
+}
+</file>
+
+<file path="src/components/academics/academic-years-tab.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { CheckCircle2, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createAcademicYearAction,
+  deleteAcademicYearAction,
+  setCurrentAcademicYearAction,
+} from "@/app/dashboard/academics/actions";
+import { ConfirmDeleteDialog } from "@/components/academics/confirm-delete-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { AcademicYear } from "@/types";
+
+interface AcademicYearsTabProps {
+  academicYears: AcademicYear[];
+  canManage: boolean;
+}
+
+export function AcademicYearsTab({
+  academicYears,
+  canManage,
+}: AcademicYearsTabProps) {
+  const [addOpen, setAddOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<AcademicYear | null>(null);
+  const [name, setName] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [isCurrent, setIsCurrent] = useState(false);
+  const [isPending, startTransition] = useTransition();
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
+
+  const resetForm = () => {
+    setName("");
+    setStartDate("");
+    setEndDate("");
+    setIsCurrent(false);
+  };
+
+  const handleCreate = (e: React.FormEvent) => {
+    e.preventDefault();
+    startTransition(async () => {
+      const result = await createAcademicYearAction({
+        name,
+        start_date: startDate,
+        end_date: endDate,
+        is_current: isCurrent,
+      });
+
+      if (result.ok) {
+        toast.success(result.message);
+        resetForm();
+        setAddOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  const handleSetCurrent = (year: AcademicYear) => {
+    setSwitchingId(year.id);
+    startTransition(async () => {
+      const result = await setCurrentAcademicYearAction({ id: year.id });
+      setSwitchingId(null);
+      if (result.ok) {
+        toast.success(result.message);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Academic Years</h2>
+          <p className="text-sm text-muted-foreground">
+            Define academic sessions and designate the active year for your
+            institution.
+          </p>
+        </div>
+
+        {canManage && (
+          <Dialog
+            open={addOpen}
+            onOpenChange={(open) => {
+              setAddOpen(open);
+              if (!open) resetForm();
+            }}
+          >
+            <DialogTrigger asChild>
+              <Button size="sm" className="gap-1.5">
+                <Plus className="size-4" />
+                Add Academic Year
+              </Button>
+            </DialogTrigger>
+            <DialogContent>
+              <form onSubmit={handleCreate} className="space-y-4">
+                <DialogHeader>
+                  <DialogTitle>Add Academic Year</DialogTitle>
+                  <DialogDescription>
+                    Create a new academic year session (for example, 2026-2027).
+                  </DialogDescription>
+                </DialogHeader>
+
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="ay-name">Name</Label>
+                    <Input
+                      id="ay-name"
+                      placeholder="2026-2027"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="ay-start">Start Date</Label>
+                      <Input
+                        id="ay-start"
+                        type="date"
+                        value={startDate}
+                        onChange={(e) => setStartDate(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="ay-end">End Date</Label>
+                      <Input
+                        id="ay-end"
+                        type="date"
+                        value={endDate}
+                        onChange={(e) => setEndDate(e.target.value)}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-sm text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={isCurrent}
+                      onChange={(e) => setIsCurrent(e.target.checked)}
+                      className="size-4 rounded border-input accent-primary"
+                    />
+                    Set as current academic year immediately
+                  </label>
+                </div>
+
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setAddOpen(false)}
+                    disabled={isPending}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={isPending}>
+                    {isPending ? "Saving..." : "Create Academic Year"}
+                  </Button>
+                </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
+        )}
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Academic Year</TableHead>
+              <TableHead>Start Date</TableHead>
+              <TableHead>End Date</TableHead>
+              <TableHead>Status</TableHead>
+              {canManage && <TableHead className="text-right">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {academicYears.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={canManage ? 5 : 4}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No academic years configured yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              academicYears.map((year) => (
+                <TableRow key={year.id}>
+                  <TableCell className="font-medium">{year.name}</TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {year.start_date}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {year.end_date}
+                  </TableCell>
+                  <TableCell>
+                    {year.is_current ? (
+                      <Badge variant="secondary" className="gap-1">
+                        <CheckCircle2 className="size-3 text-emerald-600 dark:text-emerald-400" />
+                        Current
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-muted-foreground">
+                        Inactive
+                      </Badge>
+                    )}
+                  </TableCell>
+                  {canManage && (
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-2">
+                        {!year.is_current && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => handleSetCurrent(year)}
+                            disabled={isPending && switchingId === year.id}
+                          >
+                            {isPending && switchingId === year.id
+                              ? "Updating..."
+                              : "Set as Current"}
+                          </Button>
+                        )}
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Delete ${year.name}`}
+                          onClick={() => setDeleteTarget(year)}
+                        >
+                          <Trash2 className="size-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      {deleteTarget && (
+        <ConfirmDeleteDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Academic Year"
+          description={`Delete "${deleteTarget.name}"? Any batches linked to this academic year will also be removed.`}
+          onConfirm={() => deleteAcademicYearAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/academics/academics-tabs.tsx">
+"use client";
+
+import { Lock } from "lucide-react";
+import { AcademicYearsTab } from "@/components/academics/academic-years-tab";
+import { BatchesTab } from "@/components/academics/batches-tab";
+import { DepartmentsTab } from "@/components/academics/departments-tab";
+import { ProgramsTab } from "@/components/academics/programs-tab";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type {
+  AcademicYear,
+  BatchWithRelations,
+  Department,
+  ProgramWithDepartment,
+} from "@/types";
+
+interface AcademicsTabsProps {
+  academicYears: AcademicYear[];
+  departments: Department[];
+  programs: ProgramWithDepartment[];
+  batches: BatchWithRelations[];
+  canManage: boolean;
+}
+
+export function AcademicsTabs({
+  academicYears,
+  departments,
+  programs,
+  batches,
+  canManage,
+}: AcademicsTabsProps) {
+  return (
+    <div className="space-y-6">
+      {!canManage && (
+        <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+          <Lock className="size-4 shrink-0" />
+          <span>
+            Read-only view. Only Principals and Super Admins can add, edit, or
+            delete academic configuration.
+          </span>
+        </div>
+      )}
+
+      <Tabs defaultValue="academic-years" className="space-y-4">
+        <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1 sm:w-fit">
+          <TabsTrigger value="academic-years">
+            Academic Years ({academicYears.length})
+          </TabsTrigger>
+          <TabsTrigger value="departments">
+            Departments ({departments.length})
+          </TabsTrigger>
+          <TabsTrigger value="programs">
+            Programs ({programs.length})
+          </TabsTrigger>
+          <TabsTrigger value="batches">
+            Batches / Sections ({batches.length})
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="academic-years">
+          <AcademicYearsTab
+            academicYears={academicYears}
+            canManage={canManage}
+          />
+        </TabsContent>
+
+        <TabsContent value="departments">
+          <DepartmentsTab departments={departments} canManage={canManage} />
+        </TabsContent>
+
+        <TabsContent value="programs">
+          <ProgramsTab
+            programs={programs}
+            departments={departments}
+            canManage={canManage}
+          />
+        </TabsContent>
+
+        <TabsContent value="batches">
+          <BatchesTab
+            batches={batches}
+            programs={programs}
+            academicYears={academicYears}
+            canManage={canManage}
+          />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/academics/batches-tab.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createBatchAction,
+  deleteBatchAction,
+} from "@/app/dashboard/academics/actions";
+import { ConfirmDeleteDialog } from "@/components/academics/confirm-delete-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type {
+  AcademicYear,
+  BatchWithRelations,
+  ProgramWithDepartment,
+} from "@/types";
+
+interface BatchesTabProps {
+  batches: BatchWithRelations[];
+  programs: ProgramWithDepartment[];
+  academicYears: AcademicYear[];
+  canManage: boolean;
+}
+
+export function BatchesTab({
+  batches,
+  programs,
+  academicYears,
+  canManage,
+}: BatchesTabProps) {
+  const [addOpen, setAddOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<BatchWithRelations | null>(
+    null
+  );
+  const [programId, setProgramId] = useState("");
+  const [academicYearId, setAcademicYearId] = useState("");
+  const [semester, setSemester] = useState("1");
+  const [section, setSection] = useState("A");
+  const [isPending, startTransition] = useTransition();
+
+  const defaultAcademicYearId =
+    academicYears.find((y) => y.is_current)?.id ?? academicYears[0]?.id ?? "";
+
+  const openCreate = () => {
+    setProgramId(programs[0]?.id ?? "");
+    setAcademicYearId(defaultAcademicYearId);
+    setSemester("1");
+    setSection("A");
+    setAddOpen(true);
+  };
+
+  const selectedProgram = programs.find((p) => p.id === programId);
+  const previewName = selectedProgram
+    ? `${selectedProgram.code} - Sem ${semester || "?"} - Sec ${section || "?"}`
+    : "Select a program";
+
+  const canCreate = programs.length > 0 && academicYears.length > 0;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!programId || !academicYearId) {
+      toast.error("Please select both a program and an academic year.");
+      return;
+    }
+
+    startTransition(async () => {
+      const result = await createBatchAction({
+        program_id: programId,
+        academic_year_id: academicYearId,
+        semester,
+        section,
+      });
+
+      if (result.ok) {
+        toast.success(result.message);
+        setAddOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Batches / Sections</h2>
+          <p className="text-sm text-muted-foreground">
+            Create semester sections tied to a program and academic year.
+          </p>
+        </div>
+
+        {canManage && (
+          <Button
+            size="sm"
+            onClick={openCreate}
+            disabled={!canCreate}
+            className="gap-1.5"
+          >
+            <Plus className="size-4" />
+            Add Batch / Section
+          </Button>
+        )}
+      </div>
+
+      {canManage && !canCreate && (
+        <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Create at least one academic year and one program before adding
+          batches.
+        </p>
+      )}
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Batch Name</TableHead>
+              <TableHead>Program</TableHead>
+              <TableHead>Academic Year</TableHead>
+              <TableHead>Semester</TableHead>
+              <TableHead>Section</TableHead>
+              {canManage && <TableHead className="text-right">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {batches.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={canManage ? 6 : 5}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No batches or sections configured yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              batches.map((batch) => (
+                <TableRow key={batch.id}>
+                  <TableCell className="font-medium">{batch.name}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {batch.program
+                      ? `${batch.program.name} (${batch.program.code})`
+                      : "—"}
+                  </TableCell>
+                  <TableCell>
+                    {batch.academic_year ? (
+                      <div className="flex items-center gap-1.5">
+                        <span>{batch.academic_year.name}</span>
+                        {batch.academic_year.is_current && (
+                          <Badge variant="secondary" className="text-[10px]">
+                            Current
+                          </Badge>
+                        )}
+                      </div>
+                    ) : (
+                      "—"
+                    )}
+                  </TableCell>
+                  <TableCell>Sem {batch.semester}</TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {batch.section}
+                    </Badge>
+                  </TableCell>
+                  {canManage && (
+                    <TableCell className="text-right">
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Delete ${batch.name}`}
+                        onClick={() => setDeleteTarget(batch)}
+                      >
+                        <Trash2 className="size-4 text-destructive" />
+                      </Button>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={addOpen} onOpenChange={setAddOpen}>
+        <DialogContent>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Add Batch / Section</DialogTitle>
+              <DialogDescription>
+                Assign a semester and section to a program and academic year.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="batch-program">Program</Label>
+                <Select value={programId} onValueChange={setProgramId}>
+                  <SelectTrigger id="batch-program" className="w-full">
+                    <SelectValue placeholder="Select program" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {programs.map((program) => (
+                      <SelectItem key={program.id} value={program.id}>
+                        {program.name} ({program.code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="batch-ay">Academic Year</Label>
+                <Select
+                  value={academicYearId}
+                  onValueChange={setAcademicYearId}
+                >
+                  <SelectTrigger id="batch-ay" className="w-full">
+                    <SelectValue placeholder="Select academic year" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {academicYears.map((ay) => (
+                      <SelectItem key={ay.id} value={ay.id}>
+                        {ay.name}
+                        {ay.is_current ? " (Current)" : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="batch-semester">Semester</Label>
+                  <Input
+                    id="batch-semester"
+                    type="number"
+                    min={1}
+                    max={selectedProgram?.total_semesters ?? 20}
+                    value={semester}
+                    onChange={(e) => setSemester(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="batch-section">Section</Label>
+                  <Input
+                    id="batch-section"
+                    placeholder="A"
+                    value={section}
+                    onChange={(e) => setSection(e.target.value.toUpperCase())}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-md bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                Generated Name:{" "}
+                <span className="font-medium text-foreground">
+                  {previewName}
+                </span>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setAddOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending ? "Creating..." : "Create Batch"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <ConfirmDeleteDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Batch / Section"
+          description={`Delete "${deleteTarget.name}"?`}
+          onConfirm={() => deleteBatchAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/academics/confirm-delete-dialog.tsx">
+"use client";
+
+import { useTransition } from "react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import type { ActionResult } from "@/app/dashboard/academics/actions";
+
+interface ConfirmDeleteDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description: string;
+  onConfirm: () => Promise<ActionResult>;
+}
+
+export function ConfirmDeleteDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  onConfirm,
+}: ConfirmDeleteDialogProps) {
+  const [isPending, startTransition] = useTransition();
+
+  const handleConfirm = () => {
+    startTransition(async () => {
+      const result = await onConfirm();
+      if (result.ok) {
+        toast.success(result.message);
+        onOpenChange(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={handleConfirm}
+            disabled={isPending}
+          >
+            {isPending ? "Deleting..." : "Delete"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+</file>
+
+<file path="src/components/academics/departments-tab.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createDepartmentAction,
+  deleteDepartmentAction,
+  updateDepartmentAction,
+} from "@/app/dashboard/academics/actions";
+import { ConfirmDeleteDialog } from "@/components/academics/confirm-delete-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { Department } from "@/types";
+
+interface DepartmentsTabProps {
+  departments: Department[];
+  canManage: boolean;
+}
+
+export function DepartmentsTab({
+  departments,
+  canManage,
+}: DepartmentsTabProps) {
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<Department | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Department | null>(null);
+  const [name, setName] = useState("");
+  const [code, setCode] = useState("");
+  const [isPending, startTransition] = useTransition();
+
+  const openCreate = () => {
+    setEditing(null);
+    setName("");
+    setCode("");
+    setFormOpen(true);
+  };
+
+  const openEdit = (dept: Department) => {
+    setEditing(dept);
+    setName(dept.name);
+    setCode(dept.code);
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    startTransition(async () => {
+      const result = editing
+        ? await updateDepartmentAction({ id: editing.id, name, code })
+        : await createDepartmentAction({ name, code });
+
+      if (result.ok) {
+        toast.success(result.message);
+        setFormOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Departments</h2>
+          <p className="text-sm text-muted-foreground">
+            Manage academic departments and department codes.
+          </p>
+        </div>
+
+        {canManage && (
+          <Button size="sm" onClick={openCreate} className="gap-1.5">
+            <Plus className="size-4" />
+            Add Department
+          </Button>
+        )}
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Code</TableHead>
+              <TableHead>Department Name</TableHead>
+              {canManage && <TableHead className="text-right">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {departments.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={canManage ? 3 : 2}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No departments created yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              departments.map((dept) => (
+                <TableRow key={dept.id}>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {dept.code}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">{dept.name}</TableCell>
+                  {canManage && (
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Edit ${dept.name}`}
+                          onClick={() => openEdit(dept)}
+                        >
+                          <Pencil className="size-4" />
+                        </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Delete ${dept.name}`}
+                          onClick={() => setDeleteTarget(dept)}
+                        >
+                          <Trash2 className="size-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing ? "Edit Department" : "Add Department"}
+              </DialogTitle>
+              <DialogDescription>
+                {editing
+                  ? "Update the department name or code."
+                  : "Create a new academic department."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="dept-name">Department Name</Label>
+                <Input
+                  id="dept-name"
+                  placeholder="Computer Science & Engineering"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="dept-code">Department Code</Label>
+                <Input
+                  id="dept-code"
+                  placeholder="CSE"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.toUpperCase())}
+                  required
+                />
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFormOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending
+                  ? "Saving..."
+                  : editing
+                    ? "Save Changes"
+                    : "Create Department"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <ConfirmDeleteDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Department"
+          description={`Delete "${deleteTarget.name}" (${deleteTarget.code})? Associated programs and batches will also be deleted.`}
+          onConfirm={() => deleteDepartmentAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/academics/programs-tab.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createProgramAction,
+  deleteProgramAction,
+  updateProgramAction,
+} from "@/app/dashboard/academics/actions";
+import { ConfirmDeleteDialog } from "@/components/academics/confirm-delete-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { Department, ProgramWithDepartment } from "@/types";
+
+interface ProgramsTabProps {
+  programs: ProgramWithDepartment[];
+  departments: Department[];
+  canManage: boolean;
+}
+
+export function ProgramsTab({
+  programs,
+  departments,
+  canManage,
+}: ProgramsTabProps) {
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<ProgramWithDepartment | null>(null);
+  const [deleteTarget, setDeleteTarget] =
+    useState<ProgramWithDepartment | null>(null);
+  const [departmentId, setDepartmentId] = useState("");
+  const [name, setName] = useState("");
+  const [code, setCode] = useState("");
+  const [durationYears, setDurationYears] = useState("4");
+  const [totalSemesters, setTotalSemesters] = useState("8");
+  const [isPending, startTransition] = useTransition();
+
+  const openCreate = () => {
+    setEditing(null);
+    setDepartmentId(departments[0]?.id ?? "");
+    setName("");
+    setCode("");
+    setDurationYears("4");
+    setTotalSemesters("8");
+    setFormOpen(true);
+  };
+
+  const openEdit = (program: ProgramWithDepartment) => {
+    setEditing(program);
+    setDepartmentId(program.department_id);
+    setName(program.name);
+    setCode(program.code);
+    setDurationYears(String(program.duration_years));
+    setTotalSemesters(String(program.total_semesters));
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!departmentId) {
+      toast.error("Please select a department.");
+      return;
+    }
+
+    startTransition(async () => {
+      const result = editing
+        ? await updateProgramAction({
+            id: editing.id,
+            department_id: departmentId,
+            name,
+            code,
+            duration_years: durationYears,
+            total_semesters: totalSemesters,
+          })
+        : await createProgramAction({
+            department_id: departmentId,
+            name,
+            code,
+            duration_years: durationYears,
+            total_semesters: totalSemesters,
+          });
+
+      if (result.ok) {
+        toast.success(result.message);
+        setFormOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Programs</h2>
+          <p className="text-sm text-muted-foreground">
+            Configure degree and diploma programs linked to departments.
+          </p>
+        </div>
+
+        {canManage && (
+          <Button
+            size="sm"
+            onClick={openCreate}
+            disabled={departments.length === 0}
+            className="gap-1.5"
+          >
+            <Plus className="size-4" />
+            Add Program
+          </Button>
+        )}
+      </div>
+
+      {canManage && departments.length === 0 && (
+        <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Create at least one department before adding programs.
+        </p>
+      )}
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Code</TableHead>
+              <TableHead>Program Name</TableHead>
+              <TableHead>Department</TableHead>
+              <TableHead>Duration</TableHead>
+              <TableHead>Semesters</TableHead>
+              {canManage && <TableHead className="text-right">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {programs.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={canManage ? 6 : 5}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No programs configured yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              programs.map((program) => (
+                <TableRow key={program.id}>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {program.code}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">{program.name}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {program.department
+                      ? `${program.department.name} (${program.department.code})`
+                      : "—"}
+                  </TableCell>
+                  <TableCell>{program.duration_years} yrs</TableCell>
+                  <TableCell>{program.total_semesters}</TableCell>
+                  {canManage && (
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Edit ${program.name}`}
+                          onClick={() => openEdit(program)}
+                        >
+                          <Pencil className="size-4" />
+                        </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Delete ${program.name}`}
+                          onClick={() => setDeleteTarget(program)}
+                        >
+                          <Trash2 className="size-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent>
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing ? "Edit Program" : "Add Program"}
+              </DialogTitle>
+              <DialogDescription>
+                {editing
+                  ? "Update the program configuration."
+                  : "Create a new academic program under a department."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="prog-dept">Department</Label>
+                <Select value={departmentId} onValueChange={setDepartmentId}>
+                  <SelectTrigger id="prog-dept" className="w-full">
+                    <SelectValue placeholder="Select department" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {departments.map((dept) => (
+                      <SelectItem key={dept.id} value={dept.id}>
+                        {dept.name} ({dept.code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="prog-name">Program Name</Label>
+                <Input
+                  id="prog-name"
+                  placeholder="B.E. Computer Science"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="prog-code">Program Code</Label>
+                <Input
+                  id="prog-code"
+                  placeholder="BE-CSE"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value.toUpperCase())}
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="prog-duration">Duration (Years)</Label>
+                  <Input
+                    id="prog-duration"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={durationYears}
+                    onChange={(e) => setDurationYears(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="prog-semesters">Total Semesters</Label>
+                  <Input
+                    id="prog-semesters"
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={totalSemesters}
+                    onChange={(e) => setTotalSemesters(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFormOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending
+                  ? "Saving..."
+                  : editing
+                    ? "Save Changes"
+                    : "Create Program"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <ConfirmDeleteDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Program"
+          description={`Delete "${deleteTarget.name}" (${deleteTarget.code})? Any batches linked to this program will also be removed.`}
+          onConfirm={() => deleteProgramAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/dashboard/dashboard-shell.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Building2,
+  Calendar,
+  LogOut,
+  Menu,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
+import { signOutAction } from "@/app/dashboard/actions";
+import { SidebarNav } from "@/components/dashboard/sidebar-nav";
+import { ROLE_LABELS } from "@/lib/navigation";
+import type { AcademicYear, Institution, Profile } from "@/types";
+
+interface DashboardShellProps {
+  profile: Profile;
+  institution: Institution;
+  activeAcademicYear: AcademicYear | null;
+  children: React.ReactNode;
+}
+
+function SidebarBrand({ institution }: { institution: Institution }) {
+  return (
+    <div className="flex h-16 items-center gap-2.5 px-4">
+      <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground">
+        <Building2 className="size-4" />
+      </div>
+      <div className="min-w-0">
+        <Link
+          href="/dashboard"
+          className="block truncate text-sm font-semibold tracking-tight text-foreground"
+        >
+          UniERP
+        </Link>
+        <p className="truncate text-xs text-muted-foreground">
+          {institution.code}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+export function DashboardShell({
+  profile,
+  institution,
+  activeAcademicYear,
+  children,
+}: DashboardShellProps) {
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [isPending, startTransition] = useTransition();
+
+  const handleSignOut = () => {
+    startTransition(async () => {
+      await signOutAction();
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-background">
+      {/* Desktop Fixed Sidebar */}
+      <aside className="hidden md:fixed md:inset-y-0 md:left-0 md:z-30 md:flex md:w-64 md:flex-col md:border-r md:border-border md:bg-card">
+        <SidebarBrand institution={institution} />
+        <Separator />
+        <SidebarNav role={profile.role} />
+        <Separator />
+        <div className="p-4 text-xs text-muted-foreground">
+          <p className="truncate font-medium text-foreground">
+            {institution.name}
+          </p>
+          {institution.affiliation_university && (
+            <p className="mt-0.5 truncate">
+              {institution.affiliation_university}
+            </p>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <div className="flex min-h-screen flex-col md:pl-64">
+        <header className="sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-border bg-card/95 px-4 backdrop-blur sm:px-6">
+          <div className="flex min-w-0 items-center gap-3">
+            {/* Mobile Collapsible Sidebar */}
+            <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+              <SheetTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  className="md:hidden"
+                  aria-label="Open navigation menu"
+                >
+                  <Menu className="size-4" />
+                </Button>
+              </SheetTrigger>
+              <SheetContent side="left" className="w-64 p-0">
+                <SheetHeader className="p-0">
+                  <SheetTitle className="sr-only">UniERP Navigation</SheetTitle>
+                  <SidebarBrand institution={institution} />
+                </SheetHeader>
+                <Separator />
+                <SidebarNav
+                  role={profile.role}
+                  onNavigate={() => setMobileOpen(false)}
+                />
+              </SheetContent>
+            </Sheet>
+
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <span className="truncate text-sm font-semibold text-foreground sm:text-base">
+                {institution.name}
+              </span>
+
+              {activeAcademicYear ? (
+                <Badge
+                  variant="secondary"
+                  className="gap-1.5 font-medium text-xs"
+                >
+                  <Calendar className="size-3 text-muted-foreground" />
+                  <span>AY {activeAcademicYear.name}</span>
+                </Badge>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className="gap-1.5 border-amber-500/50 bg-amber-50 text-xs font-medium text-amber-800 dark:bg-amber-950/40 dark:text-amber-300"
+                >
+                  <AlertTriangle className="size-3" />
+                  <span>No Active Year</span>
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-3">
+            <div className="hidden items-center gap-2 sm:flex">
+              <span className="text-sm font-medium text-foreground">
+                {profile.full_name}
+              </span>
+              <Badge variant="outline" className="text-xs font-medium">
+                {ROLE_LABELS[profile.role]}
+              </Badge>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleSignOut}
+              disabled={isPending}
+              className="gap-1.5"
+            >
+              <LogOut className="size-3.5" />
+              <span className="hidden sm:inline">
+                {isPending ? "Signing out..." : "Sign Out"}
+              </span>
+            </Button>
+          </div>
+        </header>
+
+        <main className="flex-1 p-4 sm:p-6 lg:p-8">{children}</main>
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/dashboard/sidebar-nav.tsx">
+"use client";
+
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import {
+  ClipboardCheck,
+  CreditCard,
+  GraduationCap,
+  LayoutDashboard,
+  ShieldAlert,
+  Users,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { getNavItemsForRole, type NavIconKey } from "@/lib/navigation";
+import { cn } from "@/lib/utils";
+import type { UserRole } from "@/types";
+
+const NAV_ICONS: Record<NavIconKey, React.ComponentType<{ className?: string }>> = {
+  overview: LayoutDashboard,
+  academics: GraduationCap,
+  people: Users,
+  attendance: ClipboardCheck,
+  fees: CreditCard,
+  audit: ShieldAlert,
+};
+
+interface SidebarNavProps {
+  role: UserRole;
+  onNavigate?: () => void;
+}
+
+export function SidebarNav({ role, onNavigate }: SidebarNavProps) {
+  const pathname = usePathname();
+  const items = getNavItemsForRole(role);
+
+  return (
+    <nav aria-label="Primary navigation" className="flex flex-1 flex-col gap-1 px-3 py-4">
+      {items.map((item) => {
+        const Icon = NAV_ICONS[item.icon];
+        const isActive =
+          !item.disabled &&
+          (item.href === "/dashboard"
+            ? pathname === "/dashboard"
+            : pathname.startsWith(item.href));
+
+        if (item.disabled) {
+          return (
+            <div
+              key={item.title}
+              aria-disabled="true"
+              className="flex cursor-not-allowed items-center justify-between rounded-md px-3 py-2 text-sm text-muted-foreground/60 select-none"
+            >
+              <span className="flex items-center gap-3">
+                <Icon className="size-4 shrink-0" />
+                <span>{item.title}</span>
+              </span>
+              {item.badge && (
+                <Badge
+                  variant="outline"
+                  className="h-5 px-1.5 text-[10px] font-normal text-muted-foreground/70"
+                >
+                  {item.badge}
+                </Badge>
+              )}
+            </div>
+          );
+        }
+
+        return (
+          <Link
+            key={item.title}
+            href={item.href}
+            onClick={onNavigate}
+            className={cn(
+              "flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors",
+              isActive
+                ? "bg-primary text-primary-foreground shadow-xs"
+                : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+            )}
+          >
+            <Icon className="size-4 shrink-0" />
+            <span>{item.title}</span>
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+</file>
+
+<file path="src/components/ui/dialog.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+import { Dialog as DialogPrimitive } from "radix-ui"
+
+import { Button } from "@/components/ui/button"
+import { XIcon } from "lucide-react"
+
+function Dialog({
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Root>) {
+  return <DialogPrimitive.Root data-slot="dialog" {...props} />
+}
+
+function DialogTrigger({
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Trigger>) {
+  return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />
+}
+
+function DialogPortal({
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Portal>) {
+  return <DialogPrimitive.Portal data-slot="dialog-portal" {...props} />
+}
+
+function DialogClose({
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Close>) {
+  return <DialogPrimitive.Close data-slot="dialog-close" {...props} />
+}
+
+function DialogOverlay({
+  className,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Overlay>) {
+  return (
+    <DialogPrimitive.Overlay
+      data-slot="dialog-overlay"
+      className={cn(
+        "fixed inset-0 isolate z-50 bg-black/10 duration-100 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function DialogContent({
+  className,
+  children,
+  showCloseButton = true,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  showCloseButton?: boolean
+}) {
+  return (
+    <DialogPortal>
+      <DialogOverlay />
+      <DialogPrimitive.Content
+        data-slot="dialog-content"
+        className={cn(
+          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl bg-popover p-4 text-sm text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          className
+        )}
+        {...props}
+      >
+        {children}
+        {showCloseButton && (
+          <DialogPrimitive.Close data-slot="dialog-close" asChild>
+            <Button
+              variant="ghost"
+              className="absolute top-2 right-2"
+              size="icon-sm"
+            >
+              <XIcon
+              />
+              <span className="sr-only">Close</span>
+            </Button>
+          </DialogPrimitive.Close>
+        )}
+      </DialogPrimitive.Content>
+    </DialogPortal>
+  )
+}
+
+function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="dialog-header"
+      className={cn("flex flex-col gap-2", className)}
+      {...props}
+    />
+  )
+}
+
+function DialogFooter({
+  className,
+  showCloseButton = false,
+  children,
+  ...props
+}: React.ComponentProps<"div"> & {
+  showCloseButton?: boolean
+}) {
+  return (
+    <div
+      data-slot="dialog-footer"
+      className={cn(
+        "-mx-4 -mb-4 flex flex-col-reverse gap-2 rounded-b-xl border-t bg-muted/50 p-4 sm:flex-row sm:justify-end",
+        className
+      )}
+      {...props}
+    >
+      {children}
+      {showCloseButton && (
+        <DialogPrimitive.Close asChild>
+          <Button variant="outline">Close</Button>
+        </DialogPrimitive.Close>
+      )}
+    </div>
+  )
+}
+
+function DialogTitle({
+  className,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Title>) {
+  return (
+    <DialogPrimitive.Title
+      data-slot="dialog-title"
+      className={cn(
+        "font-heading text-base leading-none font-medium",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function DialogDescription({
+  className,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Description>) {
+  return (
+    <DialogPrimitive.Description
+      data-slot="dialog-description"
+      className={cn(
+        "text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogOverlay,
+  DialogPortal,
+  DialogTitle,
+  DialogTrigger,
+}
+</file>
+
+<file path="src/components/ui/input.tsx">
+import * as React from "react"
+import { cn } from "cn"
+
+function Input({ className, type, ...props }: React.ComponentProps<"input">) {
+  return (
+    <input
+      type={type}
+      data-slot="input"
+      className={cn(
+        "h-8 w-full min-w-0 rounded-lg border border-input bg-transparent px-2.5 py-1 text-base transition-colors outline-none file:inline-flex file:h-6 file:border-0 file:bg-transparent file:text-sm file:font-medium file:text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-input/50 disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 md:text-sm dark:bg-input/30 dark:disabled:bg-input/80 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export { Input }
+</file>
+
+<file path="src/components/ui/label.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+import { Label as LabelPrimitive } from "radix-ui"
+
+function Label({
+  className,
+  ...props
+}: React.ComponentProps<typeof LabelPrimitive.Root>) {
+  return (
+    <LabelPrimitive.Root
+      data-slot="label"
+      className={cn(
+        "flex items-center gap-2 text-sm leading-none font-medium select-none group-data-[disabled=true]:pointer-events-none group-data-[disabled=true]:opacity-50 peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export { Label }
+</file>
+
+<file path="src/components/ui/select.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+import { Select as SelectPrimitive } from "radix-ui"
+import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
+
+function Select({
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Root>) {
+  return <SelectPrimitive.Root data-slot="select" {...props} />
+}
+
+function SelectGroup({
+  className,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Group>) {
+  return (
+    <SelectPrimitive.Group
+      data-slot="select-group"
+      className={cn("scroll-my-1 p-1", className)}
+      {...props}
+    />
+  )
+}
+
+function SelectValue({
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Value>) {
+  return <SelectPrimitive.Value data-slot="select-value" {...props} />
+}
+
+function SelectTrigger({
+  className,
+  size = "default",
+  children,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Trigger> & {
+  size?: "sm" | "default"
+}) {
+  return (
+    <SelectPrimitive.Trigger
+      data-slot="select-trigger"
+      data-size={size}
+      className={cn(
+        "flex w-fit items-center justify-between gap-1.5 rounded-lg border border-input bg-transparent py-2 pr-2 pl-2.5 text-sm whitespace-nowrap transition-colors outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 data-placeholder:text-muted-foreground data-[size=default]:h-8 data-[size=sm]:h-7 data-[size=sm]:rounded-[min(var(--radius-md),10px)] *:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-1.5 dark:bg-input/30 dark:hover:bg-input/50 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        className
+      )}
+      {...props}
+    >
+      {children}
+      <SelectPrimitive.Icon asChild>
+        <ChevronDownIcon className="pointer-events-none size-4 text-muted-foreground" />
+      </SelectPrimitive.Icon>
+    </SelectPrimitive.Trigger>
+  )
+}
+
+function SelectContent({
+  className,
+  children,
+  position = "item-aligned",
+  align = "center",
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Content>) {
+  return (
+    <SelectPrimitive.Portal>
+      <SelectPrimitive.Content
+        data-slot="select-content"
+        data-align-trigger={position === "item-aligned"}
+        className={cn("relative z-50 max-h-(--radix-select-content-available-height) min-w-36 origin-(--radix-select-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[align-trigger=true]:animate-none data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95", position ==="popper"&&"data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1", className )}
+        position={position}
+        align={align}
+        {...props}
+      >
+        <SelectScrollUpButton />
+        <SelectPrimitive.Viewport
+          data-position={position}
+          className={cn(
+            "data-[position=popper]:h-(--radix-select-trigger-height) data-[position=popper]:w-full data-[position=popper]:min-w-(--radix-select-trigger-width)",
+            position === "popper" && ""
+          )}
+        >
+          {children}
+        </SelectPrimitive.Viewport>
+        <SelectScrollDownButton />
+      </SelectPrimitive.Content>
+    </SelectPrimitive.Portal>
+  )
+}
+
+function SelectLabel({
+  className,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Label>) {
+  return (
+    <SelectPrimitive.Label
+      data-slot="select-label"
+      className={cn("px-1.5 py-1 text-xs text-muted-foreground", className)}
+      {...props}
+    />
+  )
+}
+
+function SelectItem({
+  className,
+  children,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Item>) {
+  return (
+    <SelectPrimitive.Item
+      data-slot="select-item"
+      className={cn(
+        "relative flex w-full cursor-default items-center gap-1.5 rounded-md py-1 pr-8 pl-1.5 text-sm outline-hidden select-none focus:bg-accent focus:text-accent-foreground not-data-[variant=destructive]:focus:**:text-accent-foreground data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
+        className
+      )}
+      {...props}
+    >
+      <span className="pointer-events-none absolute right-2 flex size-4 items-center justify-center">
+        <SelectPrimitive.ItemIndicator>
+          <CheckIcon className="pointer-events-none" />
+        </SelectPrimitive.ItemIndicator>
+      </span>
+      <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
+    </SelectPrimitive.Item>
+  )
+}
+
+function SelectSeparator({
+  className,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.Separator>) {
+  return (
+    <SelectPrimitive.Separator
+      data-slot="select-separator"
+      className={cn("pointer-events-none -mx-1 my-1 h-px bg-border", className)}
+      {...props}
+    />
+  )
+}
+
+function SelectScrollUpButton({
+  className,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.ScrollUpButton>) {
+  return (
+    <SelectPrimitive.ScrollUpButton
+      data-slot="select-scroll-up-button"
+      className={cn(
+        "z-10 flex cursor-default items-center justify-center bg-popover py-1 [&_svg:not([class*='size-'])]:size-4",
+        className
+      )}
+      {...props}
+    >
+      <ChevronUpIcon
+      />
+    </SelectPrimitive.ScrollUpButton>
+  )
+}
+
+function SelectScrollDownButton({
+  className,
+  ...props
+}: React.ComponentProps<typeof SelectPrimitive.ScrollDownButton>) {
+  return (
+    <SelectPrimitive.ScrollDownButton
+      data-slot="select-scroll-down-button"
+      className={cn(
+        "z-10 flex cursor-default items-center justify-center bg-popover py-1 [&_svg:not([class*='size-'])]:size-4",
+        className
+      )}
+      {...props}
+    >
+      <ChevronDownIcon
+      />
+    </SelectPrimitive.ScrollDownButton>
+  )
+}
+
+export {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectScrollDownButton,
+  SelectScrollUpButton,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+}
+</file>
+
+<file path="src/components/ui/sheet.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+import { Dialog as SheetPrimitive } from "radix-ui"
+
+import { Button } from "@/components/ui/button"
+import { XIcon } from "lucide-react"
+
+function Sheet({ ...props }: React.ComponentProps<typeof SheetPrimitive.Root>) {
+  return <SheetPrimitive.Root data-slot="sheet" {...props} />
+}
+
+function SheetTrigger({
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Trigger>) {
+  return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
+}
+
+function SheetClose({
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Close>) {
+  return <SheetPrimitive.Close data-slot="sheet-close" {...props} />
+}
+
+function SheetPortal({
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Portal>) {
+  return <SheetPrimitive.Portal data-slot="sheet-portal" {...props} />
+}
+
+function SheetOverlay({
+  className,
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Overlay>) {
+  return (
+    <SheetPrimitive.Overlay
+      data-slot="sheet-overlay"
+      className={cn(
+        "fixed inset-0 z-50 bg-black/10 duration-100 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function SheetContent({
+  className,
+  children,
+  side = "right",
+  showCloseButton = true,
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Content> & {
+  side?: "top" | "right" | "bottom" | "left"
+  showCloseButton?: boolean
+}) {
+  return (
+    <SheetPortal>
+      <SheetOverlay />
+      <SheetPrimitive.Content
+        data-slot="sheet-content"
+        data-side={side}
+        className={cn(
+          "fixed z-50 flex flex-col gap-4 bg-popover bg-clip-padding text-sm text-popover-foreground shadow-lg transition duration-200 ease-in-out data-[side=bottom]:inset-x-0 data-[side=bottom]:bottom-0 data-[side=bottom]:h-auto data-[side=bottom]:border-t data-[side=left]:inset-y-0 data-[side=left]:left-0 data-[side=left]:h-full data-[side=left]:w-3/4 data-[side=left]:border-r data-[side=right]:inset-y-0 data-[side=right]:right-0 data-[side=right]:h-full data-[side=right]:w-3/4 data-[side=right]:border-l data-[side=top]:inset-x-0 data-[side=top]:top-0 data-[side=top]:h-auto data-[side=top]:border-b data-[side=left]:sm:max-w-sm data-[side=right]:sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-[side=bottom]:data-open:slide-in-from-bottom-10 data-[side=left]:data-open:slide-in-from-left-10 data-[side=right]:data-open:slide-in-from-right-10 data-[side=top]:data-open:slide-in-from-top-10 data-closed:animate-out data-closed:fade-out-0 data-[side=bottom]:data-closed:slide-out-to-bottom-10 data-[side=left]:data-closed:slide-out-to-left-10 data-[side=right]:data-closed:slide-out-to-right-10 data-[side=top]:data-closed:slide-out-to-top-10",
+          className
+        )}
+        {...props}
+      >
+        {children}
+        {showCloseButton && (
+          <SheetPrimitive.Close data-slot="sheet-close" asChild>
+            <Button
+              variant="ghost"
+              className="absolute top-3 right-3"
+              size="icon-sm"
+            >
+              <XIcon
+              />
+              <span className="sr-only">Close</span>
+            </Button>
+          </SheetPrimitive.Close>
+        )}
+      </SheetPrimitive.Content>
+    </SheetPortal>
+  )
+}
+
+function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="sheet-header"
+      className={cn("flex flex-col gap-0.5 p-4", className)}
+      {...props}
+    />
+  )
+}
+
+function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="sheet-footer"
+      className={cn("mt-auto flex flex-col gap-2 p-4", className)}
+      {...props}
+    />
+  )
+}
+
+function SheetTitle({
+  className,
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Title>) {
+  return (
+    <SheetPrimitive.Title
+      data-slot="sheet-title"
+      className={cn(
+        "font-heading text-base font-medium text-foreground",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function SheetDescription({
+  className,
+  ...props
+}: React.ComponentProps<typeof SheetPrimitive.Description>) {
+  return (
+    <SheetPrimitive.Description
+      data-slot="sheet-description"
+      className={cn("text-sm text-muted-foreground", className)}
+      {...props}
+    />
+  )
+}
+
+export {
+  Sheet,
+  SheetTrigger,
+  SheetClose,
+  SheetContent,
+  SheetHeader,
+  SheetFooter,
+  SheetTitle,
+  SheetDescription,
+}
+</file>
+
+<file path="src/components/ui/sonner.tsx">
+"use client"
+
+import { useTheme } from "next-themes"
+import { Toaster as Sonner, type ToasterProps } from "sonner"
+import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
+
+const Toaster = ({ ...props }: ToasterProps) => {
+  const { theme = "system" } = useTheme()
+
+  return (
+    <Sonner
+      theme={theme as ToasterProps["theme"]}
+      className="toaster group"
+      icons={{
+        success: (
+          <CircleCheckIcon className="size-4" />
+        ),
+        info: (
+          <InfoIcon className="size-4" />
+        ),
+        warning: (
+          <TriangleAlertIcon className="size-4" />
+        ),
+        error: (
+          <OctagonXIcon className="size-4" />
+        ),
+        loading: (
+          <Loader2Icon className="size-4 animate-spin" />
+        ),
+      }}
+      style={
+        {
+          "--normal-bg": "var(--popover)",
+          "--normal-text": "var(--popover-foreground)",
+          "--normal-border": "var(--border)",
+          "--border-radius": "var(--radius)",
+        } as React.CSSProperties
+      }
+      toastOptions={{
+        classNames: {
+          toast: "cn-toast",
+        },
+      }}
+      {...props}
+    />
+  )
+}
+
+export { Toaster }
+</file>
+
+<file path="src/components/ui/table.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+
+function Table({ className, ...props }: React.ComponentProps<"table">) {
+  return (
+    <div
+      data-slot="table-container"
+      className="relative w-full overflow-x-auto"
+    >
+      <table
+        data-slot="table"
+        className={cn("w-full caption-bottom text-sm", className)}
+        {...props}
+      />
+    </div>
+  )
+}
+
+function TableHeader({ className, ...props }: React.ComponentProps<"thead">) {
+  return (
+    <thead
+      data-slot="table-header"
+      className={cn("[&_tr]:border-b", className)}
+      {...props}
+    />
+  )
+}
+
+function TableBody({ className, ...props }: React.ComponentProps<"tbody">) {
+  return (
+    <tbody
+      data-slot="table-body"
+      className={cn("[&_tr:last-child]:border-0", className)}
+      {...props}
+    />
+  )
+}
+
+function TableFooter({ className, ...props }: React.ComponentProps<"tfoot">) {
+  return (
+    <tfoot
+      data-slot="table-footer"
+      className={cn(
+        "border-t bg-muted/50 font-medium [&>tr]:last:border-b-0",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function TableRow({ className, ...props }: React.ComponentProps<"tr">) {
+  return (
+    <tr
+      data-slot="table-row"
+      className={cn(
+        "border-b transition-colors hover:bg-muted/50 has-aria-expanded:bg-muted/50 data-[state=selected]:bg-muted",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function TableHead({ className, ...props }: React.ComponentProps<"th">) {
+  return (
+    <th
+      data-slot="table-head"
+      className={cn(
+        "h-10 px-2 text-left align-middle font-medium whitespace-nowrap text-foreground [&:has([role=checkbox])]:pr-0",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function TableCell({ className, ...props }: React.ComponentProps<"td">) {
+  return (
+    <td
+      data-slot="table-cell"
+      className={cn(
+        "p-2 align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function TableCaption({
+  className,
+  ...props
+}: React.ComponentProps<"caption">) {
+  return (
+    <caption
+      data-slot="table-caption"
+      className={cn("mt-4 text-sm text-muted-foreground", className)}
+      {...props}
+    />
+  )
+}
+
+export {
+  Table,
+  TableHeader,
+  TableBody,
+  TableFooter,
+  TableHead,
+  TableRow,
+  TableCell,
+  TableCaption,
+}
+</file>
+
+<file path="src/components/ui/tabs.tsx">
+"use client"
+
+import * as React from "react"
+import { cva, type VariantProps } from "class-variance-authority"
+import { cn } from "cn"
+import { Tabs as TabsPrimitive } from "radix-ui"
+
+function Tabs({
+  className,
+  orientation = "horizontal",
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.Root>) {
+  return (
+    <TabsPrimitive.Root
+      data-slot="tabs"
+      data-orientation={orientation}
+      className={cn(
+        "group/tabs flex gap-2 data-horizontal:flex-col",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+const tabsListVariants = cva(
+  "group/tabs-list inline-flex w-fit items-center justify-center rounded-lg p-[3px] text-muted-foreground group-data-horizontal/tabs:h-8 group-data-vertical/tabs:h-fit group-data-vertical/tabs:flex-col data-[variant=line]:rounded-none",
+  {
+    variants: {
+      variant: {
+        default: "bg-muted",
+        line: "gap-1 bg-transparent",
+      },
+    },
+    defaultVariants: {
+      variant: "default",
+    },
+  }
+)
+
+function TabsList({
+  className,
+  variant = "default",
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.List> &
+  VariantProps<typeof tabsListVariants>) {
+  return (
+    <TabsPrimitive.List
+      data-slot="tabs-list"
+      data-variant={variant}
+      className={cn(tabsListVariants({ variant }), className)}
+      {...props}
+    />
+  )
+}
+
+function TabsTrigger({
+  className,
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.Trigger>) {
+  return (
+    <TabsPrimitive.Trigger
+      data-slot="tabs-trigger"
+      className={cn(
+        "relative inline-flex h-[calc(100%-1px)] flex-1 items-center justify-center gap-1.5 rounded-md border border-transparent px-1.5 py-0.5 text-sm font-medium whitespace-nowrap text-foreground/60 transition-all group-data-vertical/tabs:w-full group-data-vertical/tabs:justify-start hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 has-data-[icon=inline-end]:pr-1 has-data-[icon=inline-start]:pl-1 dark:text-muted-foreground dark:hover:text-foreground group-data-[variant=default]/tabs-list:data-active:shadow-sm group-data-[variant=line]/tabs-list:data-active:shadow-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "group-data-[variant=line]/tabs-list:bg-transparent group-data-[variant=line]/tabs-list:data-active:bg-transparent dark:group-data-[variant=line]/tabs-list:data-active:border-transparent dark:group-data-[variant=line]/tabs-list:data-active:bg-transparent",
+        "data-active:bg-background data-active:text-foreground dark:data-active:border-input dark:data-active:bg-input/30 dark:data-active:text-foreground",
+        "after:absolute after:bg-foreground after:opacity-0 after:transition-opacity group-data-horizontal/tabs:after:inset-x-0 group-data-horizontal/tabs:after:bottom-[-5px] group-data-horizontal/tabs:after:h-0.5 group-data-vertical/tabs:after:inset-y-0 group-data-vertical/tabs:after:-right-1 group-data-vertical/tabs:after:w-0.5 group-data-[variant=line]/tabs-list:data-active:after:opacity-100",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function TabsContent({
+  className,
+  ...props
+}: React.ComponentProps<typeof TabsPrimitive.Content>) {
+  return (
+    <TabsPrimitive.Content
+      data-slot="tabs-content"
+      className={cn("flex-1 text-sm outline-none", className)}
+      {...props}
+    />
+  )
+}
+
+export { Tabs, TabsList, TabsTrigger, TabsContent, tabsListVariants }
+</file>
+
+<file path="src/lib/auth/session.ts">
+import { cache } from "react";
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type { AcademicYear, Institution, Profile } from "@/types";
+
+export interface DashboardContext {
+  profile: Profile;
+  institution: Institution;
+  activeAcademicYear: AcademicYear | null;
+}
+
+/**
+ * Loads the authenticated user's profile, institution, and active academic year
+ * for dashboard routes. Deduplicated per request via React cache().
+ */
+export const getDashboardContext = cache(async (): Promise<DashboardContext> => {
+  if (
+    !process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  ) {
+    redirect("/");
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/");
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    redirect("/");
+  }
+
+  const [{ data: institution }, { data: activeAcademicYear }] =
+    await Promise.all([
+      supabase
+        .from("institutions")
+        .select("*")
+        .eq("id", profile.institution_id)
+        .single(),
+      supabase
+        .from("academic_years")
+        .select("*")
+        .eq("institution_id", profile.institution_id)
+        .eq("is_current", true)
+        .maybeSingle(),
+    ]);
+
+  if (!institution) {
+    redirect("/");
+  }
+
+  return {
+    profile,
+    institution,
+    activeAcademicYear: activeAcademicYear ?? null,
+  };
+});
+</file>
+
+<file path="src/lib/validations/academics.ts">
+import { z } from "zod";
+
+const uuidSchema = z.string().uuid("Invalid identifier");
+
+export const createAcademicYearSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(4, "Academic year name is required (e.g. 2026-2027)")
+      .max(64, "Academic year name is too long"),
+    start_date: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Start date must be YYYY-MM-DD"),
+    end_date: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "End date must be YYYY-MM-DD"),
+    is_current: z.boolean().optional().default(false),
+  })
+  .refine((data) => data.end_date >= data.start_date, {
+    message: "End date must be on or after start date",
+    path: ["end_date"],
+  });
+
+export const idSchema = z.object({
+  id: uuidSchema,
+});
+
+export const departmentInputSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, "Department name must be at least 2 characters")
+    .max(120, "Department name is too long"),
+  code: z
+    .string()
+    .trim()
+    .min(2, "Department code must be at least 2 characters")
+    .max(20, "Department code must be 20 characters or less")
+    .transform((v) => v.toUpperCase()),
+});
+
+export const updateDepartmentSchema = departmentInputSchema.extend({
+  id: uuidSchema,
+});
+
+export const programInputSchema = z.object({
+  department_id: uuidSchema,
+  name: z
+    .string()
+    .trim()
+    .min(2, "Program name must be at least 2 characters")
+    .max(150, "Program name is too long"),
+  code: z
+    .string()
+    .trim()
+    .min(2, "Program code must be at least 2 characters")
+    .max(24, "Program code must be 24 characters or less")
+    .transform((v) => v.toUpperCase()),
+  duration_years: z.coerce
+    .number()
+    .int("Duration must be a whole number")
+    .min(1, "Duration must be at least 1 year")
+    .max(10, "Duration cannot exceed 10 years"),
+  total_semesters: z.coerce
+    .number()
+    .int("Total semesters must be a whole number")
+    .min(1, "Must have at least 1 semester")
+    .max(20, "Total semesters cannot exceed 20"),
+});
+
+export const updateProgramSchema = programInputSchema.extend({
+  id: uuidSchema,
+});
+
+export const createBatchSchema = z.object({
+  program_id: uuidSchema,
+  academic_year_id: uuidSchema,
+  semester: z.coerce
+    .number()
+    .int("Semester must be a whole number")
+    .min(1, "Semester must be at least 1")
+    .max(20, "Semester cannot exceed 20"),
+  section: z
+    .string()
+    .trim()
+    .min(1, "Section is required (e.g. A)")
+    .max(10, "Section must be 10 characters or less")
+    .transform((v) => v.toUpperCase()),
+});
+</file>
+
+<file path="src/lib/navigation.ts">
+import type { UserRole } from "@/types";
+
+export type NavIconKey =
+  | "overview"
+  | "academics"
+  | "people"
+  | "attendance"
+  | "fees"
+  | "audit";
+
+export interface DashboardNavItem {
+  title: string;
+  href: string;
+  icon: NavIconKey;
+  roles: readonly UserRole[];
+  disabled?: boolean;
+  badge?: string;
+}
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: "Super Admin",
+  principal: "Principal",
+  hod: "HOD",
+  faculty: "Faculty",
+  accountant: "Accountant",
+  student: "Student",
+};
+
+const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+]);
+
+export function isAcademicAdminRole(role: UserRole): boolean {
+  return ACADEMIC_ADMIN_ROLES.has(role);
+}
+
+export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
+  {
+    title: "Overview",
+    href: "/dashboard",
+    icon: "overview",
+    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
+  },
+  {
+    title: "Academics",
+    href: "/dashboard/academics",
+    icon: "academics",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "People",
+    href: "#people",
+    icon: "people",
+    roles: ["super_admin", "principal", "hod"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Attendance",
+    href: "#attendance",
+    icon: "attendance",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Fees",
+    href: "#fees",
+    icon: "fees",
+    roles: ["super_admin", "principal", "accountant", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Audit Logs",
+    href: "#audit-logs",
+    icon: "audit",
+    roles: ["super_admin", "principal"],
+    disabled: true,
+    badge: "Soon",
+  },
+];
+
+export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
+  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
+}
+</file>
+
+<file path="supabase/migrations/003_academics_schema.sql">
+-- 003_academics_schema.sql
+-- Universal Multi-Tenant College ERP (UniERP) - Academic Structure & Strict RLS
+
+-- ============================================================================
+-- 1. Academic Structure Tables
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.academic_years (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  start_date date NOT NULL,
+  end_date date NOT NULL,
+  is_current boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT academic_years_institution_name_key UNIQUE (institution_id, name),
+  CONSTRAINT academic_years_date_range_check CHECK (end_date >= start_date)
+);
+
+CREATE TABLE IF NOT EXISTS public.departments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  code text NOT NULL,
+  hod_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT departments_institution_code_key UNIQUE (institution_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS public.programs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  department_id uuid NOT NULL REFERENCES public.departments(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  code text NOT NULL,
+  duration_years integer NOT NULL,
+  total_semesters integer NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT programs_institution_code_key UNIQUE (institution_id, code),
+  CONSTRAINT programs_duration_check CHECK (duration_years > 0 AND total_semesters > 0)
+);
+
+CREATE TABLE IF NOT EXISTS public.batches (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  program_id uuid NOT NULL REFERENCES public.programs(id) ON DELETE CASCADE,
+  academic_year_id uuid NOT NULL REFERENCES public.academic_years(id) ON DELETE CASCADE,
+  semester integer NOT NULL,
+  section text NOT NULL,
+  name text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT batches_semester_check CHECK (semester > 0),
+  CONSTRAINT batches_unique_section_key UNIQUE (institution_id, program_id, academic_year_id, semester, section)
+);
+
+-- ============================================================================
+-- 2. Indexes & Single Current Academic Year Enforcement
+-- ============================================================================
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_academic_years_single_current
+  ON public.academic_years (institution_id)
+  WHERE is_current = true;
+
+CREATE INDEX IF NOT EXISTS idx_academic_years_institution_id
+  ON public.academic_years (institution_id, start_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_departments_institution_id
+  ON public.departments (institution_id);
+
+CREATE INDEX IF NOT EXISTS idx_programs_institution_department
+  ON public.programs (institution_id, department_id);
+
+CREATE INDEX IF NOT EXISTS idx_batches_institution_program_year
+  ON public.batches (institution_id, program_id, academic_year_id);
+
+-- ============================================================================
+-- 3. Atomic Helper to Switch Active Academic Year
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.set_current_academic_year(p_academic_year_id uuid)
+RETURNS public.academic_years
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_institution_id uuid;
+  v_role public.user_role;
+  v_updated public.academic_years;
+BEGIN
+  v_institution_id := public.get_user_institution_id();
+  v_role := public.get_user_role();
+
+  IF v_institution_id IS NULL OR v_role NOT IN ('super_admin', 'principal') THEN
+    RAISE EXCEPTION 'Unauthorized: only super_admin or principal can set the current academic year';
+  END IF;
+
+  -- Ensure target academic year belongs to the caller's institution
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.academic_years
+    WHERE id = p_academic_year_id
+      AND institution_id = v_institution_id
+  ) THEN
+    RAISE EXCEPTION 'Academic year not found for your institution';
+  END IF;
+
+  UPDATE public.academic_years
+  SET is_current = false
+  WHERE institution_id = v_institution_id
+    AND is_current = true
+    AND id <> p_academic_year_id;
+
+  UPDATE public.academic_years
+  SET is_current = true
+  WHERE id = p_academic_year_id
+    AND institution_id = v_institution_id
+  RETURNING * INTO v_updated;
+
+  RETURN v_updated;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.set_current_academic_year(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.set_current_academic_year(uuid) TO authenticated;
+
+-- ============================================================================
+-- 4. Enable Row-Level Security (RLS)
+-- ============================================================================
+
+ALTER TABLE public.academic_years ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.departments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.programs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.batches ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================================
+-- 5. RLS Policies
+-- ============================================================================
+
+-- ---- academic_years ----
+CREATE POLICY "Authenticated users can view own institution academic years"
+  ON public.academic_years
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can insert academic years"
+  ON public.academic_years
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can update academic years"
+  ON public.academic_years
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can delete academic years"
+  ON public.academic_years
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+-- ---- departments ----
+CREATE POLICY "Authenticated users can view own institution departments"
+  ON public.departments
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can insert departments"
+  ON public.departments
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can update departments"
+  ON public.departments
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can delete departments"
+  ON public.departments
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+-- ---- programs ----
+CREATE POLICY "Authenticated users can view own institution programs"
+  ON public.programs
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can insert programs"
+  ON public.programs
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can update programs"
+  ON public.programs
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can delete programs"
+  ON public.programs
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+-- ---- batches ----
+CREATE POLICY "Authenticated users can view own institution batches"
+  ON public.batches
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can insert batches"
+  ON public.batches
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can update batches"
+  ON public.batches
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can delete batches"
+  ON public.batches
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+</file>
+
+<file path="public/file.svg">
+<svg fill="none" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><path d="M14.5 13.5V5.41a1 1 0 0 0-.3-.7L9.8.29A1 1 0 0 0 9.08 0H1.5v13.5A2.5 2.5 0 0 0 4 16h8a2.5 2.5 0 0 0 2.5-2.5m-1.5 0v-7H8v-5H3v12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1M9.5 5V2.12L12.38 5zM5.13 5h-.62v1.25h2.12V5zm-.62 3h7.12v1.25H4.5zm.62 3h-.62v1.25h7.12V11z" clip-rule="evenodd" fill="#666" fill-rule="evenodd"/></svg>
+</file>
+
+<file path="public/globe.svg">
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g clip-path="url(#a)"><path fill-rule="evenodd" clip-rule="evenodd" d="M10.27 14.1a6.5 6.5 0 0 0 3.67-3.45q-1.24.21-2.7.34-.31 1.83-.97 3.1M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m.48-1.52a7 7 0 0 1-.96 0H7.5a4 4 0 0 1-.84-1.32q-.38-.89-.63-2.08a40 40 0 0 0 3.92 0q-.25 1.2-.63 2.08a4 4 0 0 1-.84 1.31zm2.94-4.76q1.66-.15 2.95-.43a7 7 0 0 0 0-2.58q-1.3-.27-2.95-.43a18 18 0 0 1 0 3.44m-1.27-3.54a17 17 0 0 1 0 3.64 39 39 0 0 1-4.3 0 17 17 0 0 1 0-3.64 39 39 0 0 1 4.3 0m1.1-1.17q1.45.13 2.69.34a6.5 6.5 0 0 0-3.67-3.44q.65 1.26.98 3.1M8.48 1.5l.01.02q.41.37.84 1.31.38.89.63 2.08a40 40 0 0 0-3.92 0q.25-1.2.63-2.08a4 4 0 0 1 .85-1.32 7 7 0 0 1 .96 0m-2.75.4a6.5 6.5 0 0 0-3.67 3.44 29 29 0 0 1 2.7-.34q.31-1.83.97-3.1M4.58 6.28q-1.66.16-2.95.43a7 7 0 0 0 0 2.58q1.3.27 2.95.43a18 18 0 0 1 0-3.44m.17 4.71q-1.45-.12-2.69-.34a6.5 6.5 0 0 0 3.67 3.44q-.65-1.27-.98-3.1" fill="#666"/></g><defs><clipPath id="a"><path fill="#fff" d="M0 0h16v16H0z"/></clipPath></defs></svg>
+</file>
+
+<file path="public/next.svg">
+<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 394 80"><path fill="#000" d="M262 0h68.5v12.7h-27.2v66.6h-13.6V12.7H262V0ZM149 0v12.7H94v20.4h44.3v12.6H94v21h55v12.6H80.5V0h68.7zm34.3 0h-17.8l63.8 79.4h17.9l-32-39.7 32-39.6h-17.9l-23 28.6-23-28.6zm18.3 56.7-9-11-27.1 33.7h17.8l18.3-22.7z"/><path fill="#000" d="M81 79.3 17 0H0v79.3h13.6V17l50.2 62.3H81Zm252.6-.4c-1 0-1.8-.4-2.5-1s-1.1-1.6-1.1-2.6.3-1.8 1-2.5 1.6-1 2.6-1 1.8.3 2.5 1a3.4 3.4 0 0 1 .6 4.3 3.7 3.7 0 0 1-3 1.8zm23.2-33.5h6v23.3c0 2.1-.4 4-1.3 5.5a9.1 9.1 0 0 1-3.8 3.5c-1.6.8-3.5 1.3-5.7 1.3-2 0-3.7-.4-5.3-1s-2.8-1.8-3.7-3.2c-.9-1.3-1.4-3-1.4-5h6c.1.8.3 1.6.7 2.2s1 1.2 1.6 1.5c.7.4 1.5.5 2.4.5 1 0 1.8-.2 2.4-.6a4 4 0 0 0 1.6-1.8c.3-.8.5-1.8.5-3V45.5zm30.9 9.1a4.4 4.4 0 0 0-2-3.3 7.5 7.5 0 0 0-4.3-1.1c-1.3 0-2.4.2-3.3.5-.9.4-1.6 1-2 1.6a3.5 3.5 0 0 0-.3 4c.3.5.7.9 1.3 1.2l1.8 1 2 .5 3.2.8c1.3.3 2.5.7 3.7 1.2a13 13 0 0 1 3.2 1.8 8.1 8.1 0 0 1 3 6.5c0 2-.5 3.7-1.5 5.1a10 10 0 0 1-4.4 3.5c-1.8.8-4.1 1.2-6.8 1.2-2.6 0-4.9-.4-6.8-1.2-2-.8-3.4-2-4.5-3.5a10 10 0 0 1-1.7-5.6h6a5 5 0 0 0 3.5 4.6c1 .4 2.2.6 3.4.6 1.3 0 2.5-.2 3.5-.6 1-.4 1.8-1 2.4-1.7a4 4 0 0 0 .8-2.4c0-.9-.2-1.6-.7-2.2a11 11 0 0 0-2.1-1.4l-3.2-1-3.8-1c-2.8-.7-5-1.7-6.6-3.2a7.2 7.2 0 0 1-2.4-5.7 8 8 0 0 1 1.7-5 10 10 0 0 1 4.3-3.5c2-.8 4-1.2 6.4-1.2 2.3 0 4.4.4 6.2 1.2 1.8.8 3.2 2 4.3 3.4 1 1.4 1.5 3 1.5 5h-5.8z"/></svg>
+</file>
+
+<file path="public/vercel.svg">
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1155 1000"><path d="m577.3 0 577.4 1000H0z" fill="#fff"/></svg>
+</file>
+
+<file path="public/window.svg">
+<svg fill="none" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M1.5 2.5h13v10a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1zM0 1h16v11.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 0 12.5zm3.75 4.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5M7 4.75a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0m1.75.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5" fill="#666"/></svg>
+</file>
+
+<file path="src/app/globals.css">
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+/* Professional Slate / Zinc administrative theme */
+:root {
+  --background: oklch(0.985 0.002 247.839);
+  --foreground: oklch(0.141 0.005 285.823);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.141 0.005 285.823);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.141 0.005 285.823);
+  --primary: oklch(0.21 0.034 264.665);
+  --primary-foreground: oklch(0.985 0.002 247.839);
+  --secondary: oklch(0.967 0.003 264.542);
+  --secondary-foreground: oklch(0.21 0.034 264.665);
+  --muted: oklch(0.967 0.003 264.542);
+  --muted-foreground: oklch(0.551 0.027 264.364);
+  --accent: oklch(0.967 0.003 264.542);
+  --accent-foreground: oklch(0.21 0.034 264.665);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.92 0.004 286.32);
+  --input: oklch(0.92 0.004 286.32);
+  --ring: oklch(0.551 0.027 264.364);
+  --chart-1: oklch(0.646 0.222 41.116);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+  --radius: 0.5rem;
+  --sidebar: oklch(0.985 0.002 247.839);
+  --sidebar-foreground: oklch(0.141 0.005 285.823);
+  --sidebar-primary: oklch(0.21 0.034 264.665);
+  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-accent: oklch(0.967 0.003 264.542);
+  --sidebar-accent-foreground: oklch(0.21 0.034 264.665);
+  --sidebar-border: oklch(0.92 0.004 286.32);
+  --sidebar-ring: oklch(0.551 0.027 264.364);
+}
+
+.dark {
+  --background: oklch(0.141 0.005 285.823);
+  --foreground: oklch(0.985 0.002 247.839);
+  --card: oklch(0.183 0.006 285.79);
+  --card-foreground: oklch(0.985 0.002 247.839);
+  --popover: oklch(0.183 0.006 285.79);
+  --popover-foreground: oklch(0.985 0.002 247.839);
+  --primary: oklch(0.928 0.006 264.531);
+  --primary-foreground: oklch(0.21 0.034 264.665);
+  --secondary: oklch(0.274 0.006 286.033);
+  --secondary-foreground: oklch(0.985 0.002 247.839);
+  --muted: oklch(0.274 0.006 286.033);
+  --muted-foreground: oklch(0.705 0.015 286.067);
+  --accent: oklch(0.274 0.006 286.033);
+  --accent-foreground: oklch(0.985 0.002 247.839);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.552 0.016 285.938);
+  --chart-1: oklch(0.488 0.243 264.376);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+  --sidebar: oklch(0.183 0.006 285.79);
+  --sidebar-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-primary: oklch(0.488 0.243 264.376);
+  --sidebar-primary-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-accent: oklch(0.274 0.006 286.033);
+  --sidebar-accent-foreground: oklch(0.985 0.002 247.839);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.552 0.016 285.938);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
+</file>
+
+<file path="src/app/layout.tsx">
+import type { Metadata } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
+import { Toaster } from "@/components/ui/sonner";
+import "./globals.css";
+
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const geistMono = Geist_Mono({
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
+});
+
+export const metadata: Metadata = {
+  title: "UniERP",
+  description: "Universal Multi-Tenant College ERP Platform",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
+    >
+      <body className="min-h-full flex flex-col font-sans">
+        {children}
+        <Toaster richColors position="top-right" />
+      </body>
+    </html>
+  );
+}
+</file>
+
+<file path="src/app/page.tsx">
+import { CheckCircle2, Database, ShieldCheck } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
+
+const FOUNDATION_CHECKS = [
+  {
+    label: "Framework & Types",
+    detail: "Next.js App Router, TypeScript strict mode, Tailwind CSS & shadcn/ui",
+    status: "Ready",
+    icon: CheckCircle2,
+  },
+  {
+    label: "Supabase SSR Auth",
+    detail: "Browser, server, and request session helpers configured",
+    status: "Ready",
+    icon: ShieldCheck,
+  },
+  {
+    label: "Multi-Tenant Schema & RLS",
+    detail: "institutions, profiles, and immutable audit_logs with tenant isolation",
+    status: "Ready",
+    icon: Database,
+  },
+] as const;
+
+export default function Home() {
+  const supabaseConfigured = Boolean(
+    process.env.NEXT_PUBLIC_SUPABASE_URL &&
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  );
+
+  return (
+    <main className="flex flex-1 items-center justify-center bg-background px-6 py-16">
+      <Card className="w-full max-w-lg border-border/80 shadow-sm">
+        <CardHeader className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              System Foundation
+            </span>
+            <Badge variant="secondary" className="gap-1.5 font-medium">
+              <span className="size-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+              Operational
+            </Badge>
+          </div>
+          <div className="space-y-1">
+            <CardTitle className="text-3xl font-semibold tracking-tight">
+              UniERP
+            </CardTitle>
+            <CardDescription className="text-sm">
+              Universal Multi-Tenant College ERP Platform
+            </CardDescription>
+          </div>
+        </CardHeader>
+
+        <Separator />
+
+        <CardContent className="space-y-4 pt-6">
+          <ul className="space-y-3">
+            {FOUNDATION_CHECKS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <li
+                  key={item.label}
+                  className="flex items-start justify-between gap-4 rounded-lg border border-border/60 bg-muted/30 p-3"
+                >
+                  <div className="flex items-start gap-3">
+                    <Icon className="mt-0.5 size-4 shrink-0 text-foreground/80" />
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-medium leading-none">
+                        {item.label}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {item.detail}
+                      </p>
+                    </div>
+                  </div>
+                  <Badge variant="outline" className="shrink-0 text-xs">
+                    {item.status}
+                  </Badge>
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="flex items-center justify-between rounded-md bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+            <span>Supabase Environment Variables</span>
+            <span className="font-mono font-medium text-foreground">
+              {supabaseConfigured ? "Configured" : "Pending (.env.local)"}
+            </span>
+          </div>
+        </CardContent>
+      </Card>
+    </main>
+  );
+}
+</file>
+
+<file path="src/components/ui/badge.tsx">
+import * as React from "react"
+import { cva, type VariantProps } from "class-variance-authority"
+import { cn } from "cn"
+import { Slot } from "radix-ui"
+
+const badgeVariants = cva(
+  "group/badge inline-flex h-5 w-fit shrink-0 items-center justify-center gap-1 overflow-hidden rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium whitespace-nowrap transition-all focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>svg]:pointer-events-none [&>svg]:size-3!",
+  {
+    variants: {
+      variant: {
+        default: "bg-primary text-primary-foreground [a]:hover:bg-primary/80",
+        secondary:
+          "bg-secondary text-secondary-foreground [a]:hover:bg-secondary/80",
+        destructive:
+          "bg-destructive/10 text-destructive focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:focus-visible:ring-destructive/40 [a]:hover:bg-destructive/20",
+        outline:
+          "border-border text-foreground [a]:hover:bg-muted [a]:hover:text-muted-foreground",
+        ghost:
+          "hover:bg-muted hover:text-muted-foreground dark:hover:bg-muted/50",
+        link: "text-primary underline-offset-4 hover:underline",
+      },
+    },
+    defaultVariants: {
+      variant: "default",
+    },
+  }
+)
+
+function Badge({
+  className,
+  variant = "default",
+  asChild = false,
+  ...props
+}: React.ComponentProps<"span"> &
+  VariantProps<typeof badgeVariants> & { asChild?: boolean }) {
+  const Comp = asChild ? Slot.Root : "span"
+
+  return (
+    <Comp
+      data-slot="badge"
+      data-variant={variant}
+      className={cn(badgeVariants({ variant }), className)}
+      {...props}
+    />
+  )
+}
+
+export { Badge, badgeVariants }
+</file>
+
+<file path="src/components/ui/button.tsx">
+import * as React from "react"
+import { cva, type VariantProps } from "class-variance-authority"
+import { cn } from "cn"
+import { Slot } from "radix-ui"
+
+const buttonVariants = cva(
+  "group/button inline-flex shrink-0 items-center justify-center rounded-lg border border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-all outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 active:not-aria-[haspopup]:translate-y-px disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  {
+    variants: {
+      variant: {
+        default: "bg-primary text-primary-foreground hover:bg-primary/80",
+        outline:
+          "border-border bg-background hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50",
+        secondary:
+          "bg-secondary text-secondary-foreground hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_5%)] aria-expanded:bg-secondary aria-expanded:text-secondary-foreground",
+        ghost:
+          "hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground dark:hover:bg-muted/50",
+        destructive:
+          "bg-destructive/10 text-destructive hover:bg-destructive/20 focus-visible:border-destructive/40 focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:hover:bg-destructive/30 dark:focus-visible:ring-destructive/40",
+        link: "text-primary underline-offset-4 hover:underline",
+      },
+      size: {
+        default:
+          "h-8 gap-1.5 px-2.5 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
+        xs: "h-6 gap-1 rounded-[min(var(--radius-md),10px)] px-2 text-xs in-data-[slot=button-group]:rounded-lg has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3",
+        sm: "h-7 gap-1 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] in-data-[slot=button-group]:rounded-lg has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 [&_svg:not([class*='size-'])]:size-3.5",
+        lg: "h-9 gap-1.5 px-2.5 has-data-[icon=inline-end]:pr-2 has-data-[icon=inline-start]:pl-2",
+        icon: "size-8",
+        "icon-xs":
+          "size-6 rounded-[min(var(--radius-md),10px)] in-data-[slot=button-group]:rounded-lg [&_svg:not([class*='size-'])]:size-3",
+        "icon-sm":
+          "size-7 rounded-[min(var(--radius-md),12px)] in-data-[slot=button-group]:rounded-lg",
+        "icon-lg": "size-9",
+      },
+    },
+    defaultVariants: {
+      variant: "default",
+      size: "default",
+    },
+  }
+)
+
+function Button({
+  className,
+  variant = "default",
+  size = "default",
+  asChild = false,
+  ...props
+}: React.ComponentProps<"button"> &
+  VariantProps<typeof buttonVariants> & {
+    asChild?: boolean
+  }) {
+  const Comp = asChild ? Slot.Root : "button"
+
+  return (
+    <Comp
+      data-slot="button"
+      data-variant={variant}
+      data-size={size}
+      className={cn(buttonVariants({ variant, size, className }))}
+      {...props}
+    />
+  )
+}
+
+export { Button, buttonVariants }
+</file>
+
+<file path="src/components/ui/card.tsx">
+import * as React from "react"
+import { cn } from "cn"
+
+function Card({
+  className,
+  size = "default",
+  ...props
+}: React.ComponentProps<"div"> & { size?: "default" | "sm" }) {
+  return (
+    <div
+      data-slot="card"
+      data-size={size}
+      className={cn(
+        "group/card flex flex-col gap-(--card-spacing) overflow-hidden rounded-xl bg-card py-(--card-spacing) text-sm text-card-foreground ring-1 ring-foreground/10 [--card-spacing:--spacing(4)] has-data-[slot=card-footer]:pb-0 has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(3)] data-[size=sm]:has-data-[slot=card-footer]:pb-0 *:[img:first-child]:rounded-t-xl *:[img:last-child]:rounded-b-xl",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-header"
+      className={cn(
+        "group/card-header @container/card-header grid auto-rows-min items-start gap-1 rounded-t-xl px-(--card-spacing) has-data-[slot=card-action]:grid-cols-[1fr_auto] has-data-[slot=card-description]:grid-rows-[auto_auto] [.border-b]:pb-(--card-spacing)",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function CardTitle({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-title"
+      className={cn(
+        "font-heading text-base leading-snug font-medium group-data-[size=sm]/card:text-sm",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function CardDescription({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-description"
+      className={cn("text-sm text-muted-foreground", className)}
+      {...props}
+    />
+  )
+}
+
+function CardAction({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-action"
+      className={cn(
+        "col-start-2 row-span-2 row-start-1 self-start justify-self-end",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+function CardContent({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-content"
+      className={cn("px-(--card-spacing)", className)}
+      {...props}
+    />
+  )
+}
+
+function CardFooter({ className, ...props }: React.ComponentProps<"div">) {
+  return (
+    <div
+      data-slot="card-footer"
+      className={cn(
+        "flex items-center rounded-b-xl border-t bg-muted/50 p-(--card-spacing)",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export {
+  Card,
+  CardHeader,
+  CardFooter,
+  CardTitle,
+  CardAction,
+  CardDescription,
+  CardContent,
+}
+</file>
+
+<file path="src/components/ui/separator.tsx">
+"use client"
+
+import * as React from "react"
+import { cn } from "cn"
+import { Separator as SeparatorPrimitive } from "radix-ui"
+
+function Separator({
+  className,
+  orientation = "horizontal",
+  decorative = true,
+  ...props
+}: React.ComponentProps<typeof SeparatorPrimitive.Root>) {
+  return (
+    <SeparatorPrimitive.Root
+      data-slot="separator"
+      decorative={decorative}
+      orientation={orientation}
+      className={cn(
+        "shrink-0 bg-border data-horizontal:h-px data-horizontal:w-full data-vertical:w-px data-vertical:self-stretch",
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+export { Separator }
+</file>
+
+<file path="src/lib/supabase/client.ts">
+import { createBrowserClient } from "@supabase/ssr";
+import type { Database } from "@/types/database";
+
+/**
+ * Creates a typed Supabase client for browser (Client Component) usage.
+ */
+export function createClient() {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    throw new Error(
+      "Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY environment variables."
+    );
+  }
+
+  return createBrowserClient<Database>(supabaseUrl, supabaseAnonKey);
+}
+</file>
+
+<file path="src/lib/supabase/middleware.ts">
+import { createServerClient } from "@supabase/ssr";
+import { NextResponse, type NextRequest } from "next/server";
+import type { Database } from "@/types/database";
+
+/**
+ * Refreshes the Supabase auth session on incoming requests and syncs cookies.
+ */
+export async function updateSession(request: NextRequest) {
+  let supabaseResponse = NextResponse.next({
+    request,
+  });
+
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    return supabaseResponse;
+  }
+
+  const supabase = createServerClient<Database>(supabaseUrl, supabaseAnonKey, {
+    cookies: {
+      getAll() {
+        return request.cookies.getAll();
+      },
+      setAll(cookiesToSet) {
+        cookiesToSet.forEach(({ name, value }) =>
+          request.cookies.set(name, value)
+        );
+        supabaseResponse = NextResponse.next({
+          request,
+        });
+        cookiesToSet.forEach(({ name, value, options }) =>
+          supabaseResponse.cookies.set(name, value, options)
+        );
+      },
+    },
+  });
+
+  // Refresh session if expired — required for Server Components.
+  await supabase.auth.getUser();
+
+  return supabaseResponse;
+}
+</file>
+
+<file path="src/lib/supabase/server.ts">
+import { createServerClient } from "@supabase/ssr";
+import { cookies } from "next/headers";
+import type { Database } from "@/types/database";
+
+/**
+ * Creates a typed Supabase client for Server Components, Server Actions, and Route Handlers.
+ */
+export async function createClient() {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (!supabaseUrl || !supabaseAnonKey) {
+    throw new Error(
+      "Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY environment variables."
+    );
+  }
+
+  const cookieStore = await cookies();
+
+  return createServerClient<Database>(supabaseUrl, supabaseAnonKey, {
+    cookies: {
+      getAll() {
+        return cookieStore.getAll();
+      },
+      setAll(cookiesToSet) {
+        try {
+          cookiesToSet.forEach(({ name, value, options }) =>
+            cookieStore.set(name, value, options)
+          );
+        } catch {
+          // The `setAll` method was called from a Server Component.
+          // This can be ignored when middleware refreshes user sessions.
+        }
+      },
+    },
+  });
+}
+</file>
+
+<file path="src/lib/utils.ts">
+export { cn } from "cn"
+</file>
+
+<file path="src/types/database.ts">
+export type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | { [key: string]: Json | undefined }
+  | Json[];
+
+export type UserRole =
+  | "super_admin"
+  | "principal"
+  | "hod"
+  | "faculty"
+  | "accountant"
+  | "student";
+
+export type InstitutionSettings = {
+  min_attendance_percentage?: number;
+  [key: string]: Json | undefined;
+};
+
+export type Institution = {
+  id: string;
+  name: string;
+  code: string;
+  logo_url: string | null;
+  address: string | null;
+  affiliation_university: string | null;
+  settings: InstitutionSettings;
+  created_at: string;
+};
+
+export type Profile = {
+  id: string;
+  institution_id: string;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  role: UserRole;
+  is_active: boolean;
+  created_at: string;
+};
+
+export type AuditLog = {
+  id: string;
+  institution_id: string;
+  user_id: string;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  old_data: Json | null;
+  new_data: Json | null;
+  created_at: string;
+};
+
+export type AcademicYear = {
+  id: string;
+  institution_id: string;
+  name: string;
+  start_date: string;
+  end_date: string;
+  is_current: boolean;
+  created_at: string;
+};
+
+export type Department = {
+  id: string;
+  institution_id: string;
+  name: string;
+  code: string;
+  hod_id: string | null;
+  created_at: string;
+};
+
+export type Program = {
+  id: string;
+  institution_id: string;
+  department_id: string;
+  name: string;
+  code: string;
+  duration_years: number;
+  total_semesters: number;
+  created_at: string;
+};
+
+export type Batch = {
+  id: string;
+  institution_id: string;
+  program_id: string;
+  academic_year_id: string;
+  semester: number;
+  section: string;
+  name: string;
+  created_at: string;
+};
+
+export type ProgramWithDepartment = Program & {
+  department: Pick<Department, "id" | "name" | "code"> | null;
+};
+
+export type BatchWithRelations = Batch & {
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+  academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+};
+
+export type Database = {
+  public: {
+    Tables: {
+      institutions: {
+        Row: Institution;
+        Insert: {
+          id?: string;
+          name: string;
+          code: string;
+          logo_url?: string | null;
+          address?: string | null;
+          affiliation_university?: string | null;
+          settings?: InstitutionSettings;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          name?: string;
+          code?: string;
+          logo_url?: string | null;
+          address?: string | null;
+          affiliation_university?: string | null;
+          settings?: InstitutionSettings;
+          created_at?: string;
+        };
+        Relationships: [];
+      };
+      profiles: {
+        Row: Profile;
+        Insert: {
+          id: string;
+          institution_id: string;
+          full_name: string;
+          email: string;
+          phone?: string | null;
+          role?: UserRole;
+          is_active?: boolean;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          full_name?: string;
+          email?: string;
+          phone?: string | null;
+          role?: UserRole;
+          is_active?: boolean;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "profiles_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      audit_logs: {
+        Row: AuditLog;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          user_id: string;
+          action: string;
+          entity_type: string;
+          entity_id?: string | null;
+          old_data?: Json | null;
+          new_data?: Json | null;
+          created_at?: string;
+        };
+        Update: Record<string, never>;
+        Relationships: [
+          {
+            foreignKeyName: "audit_logs_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "audit_logs_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      academic_years: {
+        Row: AcademicYear;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          name: string;
+          start_date: string;
+          end_date: string;
+          is_current?: boolean;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          name?: string;
+          start_date?: string;
+          end_date?: string;
+          is_current?: boolean;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "academic_years_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      departments: {
+        Row: Department;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          name: string;
+          code: string;
+          hod_id?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          name?: string;
+          code?: string;
+          hod_id?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "departments_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "departments_hod_id_fkey";
+            columns: ["hod_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      programs: {
+        Row: Program;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          department_id: string;
+          name: string;
+          code: string;
+          duration_years: number;
+          total_semesters: number;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          department_id?: string;
+          name?: string;
+          code?: string;
+          duration_years?: number;
+          total_semesters?: number;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "programs_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "programs_department_id_fkey";
+            columns: ["department_id"];
+            isOneToOne: false;
+            referencedRelation: "departments";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      batches: {
+        Row: Batch;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          program_id: string;
+          academic_year_id: string;
+          semester: number;
+          section: string;
+          name: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          program_id?: string;
+          academic_year_id?: string;
+          semester?: number;
+          section?: string;
+          name?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "batches_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "batches_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "batches_academic_year_id_fkey";
+            columns: ["academic_year_id"];
+            isOneToOne: false;
+            referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+    };
+    Views: Record<string, never>;
+    Functions: {
+      get_user_institution_id: {
+        Args: Record<PropertyKey, never>;
+        Returns: string | null;
+      };
+      get_user_role: {
+        Args: Record<PropertyKey, never>;
+        Returns: UserRole | null;
+      };
+      set_current_academic_year: {
+        Args: {
+          p_academic_year_id: string;
+        };
+        Returns: AcademicYear;
+      };
+    };
+    Enums: {
+      user_role: UserRole;
+    };
+    CompositeTypes: Record<string, never>;
+  };
+};
+</file>
+
+<file path="src/types/index.ts">
+export * from "./database";
+</file>
+
+<file path="src/proxy.ts">
+import { type NextRequest } from "next/server";
+import { updateSession } from "@/lib/supabase/middleware";
+
+export async function proxy(request: NextRequest) {
+  return await updateSession(request);
+}
+
+export const config = {
+  matcher: [
+    /*
+     * Match all request paths except for the ones starting with:
+     * - _next/static (static files)
+     * - _next/image (image optimization files)
+     * - favicon.ico (favicon file)
+     */
+    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+  ],
+};
+</file>
+
+<file path="supabase/migrations/001_initial_schema.sql">
+-- 001_initial_schema.sql
+-- Universal Multi-Tenant College ERP (UniERP) - Core Schema & Strict RLS
+
+-- Enable pgcrypto for gen_random_uuid()
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- ============================================================================
+-- 1. Custom Types / Enums
+-- ============================================================================
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'user_role') THEN
+    CREATE TYPE public.user_role AS ENUM (
+      'super_admin',
+      'principal',
+      'hod',
+      'faculty',
+      'accountant',
+      'student'
+    );
+  END IF;
+END
+$$;
+
+-- ============================================================================
+-- 2. Core Multi-Tenant Tables
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.institutions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  code text NOT NULL UNIQUE,
+  logo_url text,
+  address text,
+  affiliation_university text,
+  settings jsonb NOT NULL DEFAULT '{"min_attendance_percentage": 75}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.profiles (
+  id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE RESTRICT,
+  full_name text NOT NULL,
+  email text NOT NULL,
+  phone text,
+  role public.user_role NOT NULL DEFAULT 'student',
+  is_active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.audit_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+  action text NOT NULL,
+  entity_type text NOT NULL,
+  entity_id uuid,
+  old_data jsonb,
+  new_data jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ============================================================================
+-- 3. Indexes for Multi-Tenant Query Performance
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_profiles_institution_id
+  ON public.profiles (institution_id);
+
+CREATE INDEX IF NOT EXISTS idx_profiles_institution_role
+  ON public.profiles (institution_id, role);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_institution_email
+  ON public.profiles (institution_id, lower(email));
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_institution_created_at
+  ON public.audit_logs (institution_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_entity
+  ON public.audit_logs (institution_id, entity_type, entity_id);
+
+-- ============================================================================
+-- 4. RLS Helper Functions
+-- ============================================================================
+
+-- Returns the institution_id of the currently authenticated user (auth.uid()).
+-- SECURITY DEFINER prevents RLS recursion when called inside table policies.
+CREATE OR REPLACE FUNCTION public.get_user_institution_id()
+RETURNS uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT institution_id
+  FROM public.profiles
+  WHERE id = auth.uid()
+  LIMIT 1;
+$$;
+
+-- Returns the role of the currently authenticated user (auth.uid()).
+CREATE OR REPLACE FUNCTION public.get_user_role()
+RETURNS public.user_role
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT role
+  FROM public.profiles
+  WHERE id = auth.uid()
+  LIMIT 1;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_user_institution_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_user_institution_id() TO authenticated;
+
+REVOKE ALL ON FUNCTION public.get_user_role() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_user_role() TO authenticated;
+
+-- ============================================================================
+-- 5. Enable Row-Level Security (RLS)
+-- ============================================================================
+
+ALTER TABLE public.institutions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+
+-- Enforce immutability of audit_logs at the privilege layer as well
+REVOKE UPDATE, DELETE ON public.audit_logs FROM authenticated, anon;
+
+-- ============================================================================
+-- 6. RLS Policies
+-- ============================================================================
+
+-- ---- institutions ----
+CREATE POLICY "Users can view their own institution"
+  ON public.institutions
+  FOR SELECT
+  TO authenticated
+  USING (id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can update their own institution"
+  ON public.institutions
+  FOR UPDATE
+  TO authenticated
+  USING (
+    id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+-- ---- profiles ----
+CREATE POLICY "Users can view profiles in their own institution"
+  ON public.profiles
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Principals and super admins can insert profiles in their institution"
+  ON public.profiles
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Principals and super admins can update profiles in their institution"
+  ON public.profiles
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal')
+  );
+
+CREATE POLICY "Users can update their own profile without changing tenant or role"
+  ON public.profiles
+  FOR UPDATE
+  TO authenticated
+  USING (
+    id = auth.uid()
+    AND institution_id = public.get_user_institution_id()
+  )
+  WITH CHECK (
+    id = auth.uid()
+    AND institution_id = public.get_user_institution_id()
+    AND role = public.get_user_role()
+  );
+
+CREATE POLICY "Super admins can delete profiles in their institution"
+  ON public.profiles
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() = 'super_admin'
+  );
+
+-- ---- audit_logs ----
+-- Insert-only for authenticated users within their own institution
+CREATE POLICY "Authenticated users can insert audit logs for their institution"
+  ON public.audit_logs
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND user_id = auth.uid()
+  );
+
+-- Read-only for principal and super_admin roles within the same institution
+CREATE POLICY "Principals and super admins can view audit logs in their institution"
+  ON public.audit_logs
+  FOR SELECT
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('principal', 'super_admin')
+  );
+</file>
+
+<file path=".gitignore">
+# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
+
+# dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# testing
+/coverage
+
+# next.js
+/.next/
+/out/
+
+# production
+/build
+
+# misc
+.DS_Store
+*.pem
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# env files (can opt-in for committing if needed)
+.env*
+!.env.local.example
+
+# vercel
+.vercel
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+</file>
+
+<file path="AGENTS.md">
+<!-- BEGIN:nextjs-agent-rules -->
+
+## This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+
+This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+
+<!-- END:nextjs-agent-rules -->
+</file>
+
+<file path="components.json">
+{
+  "$schema": "https://ui.shadcn.com/schema.json",
+  "style": "radix-nova",
+  "rsc": true,
+  "tsx": true,
+  "tailwind": {
+    "config": "",
+    "css": "src/app/globals.css",
+    "baseColor": "neutral",
+    "cssVariables": true,
+    "prefix": ""
+  },
+  "iconLibrary": "lucide",
+  "rtl": false,
+  "aliases": {
+    "components": "@/components",
+    "utils": "@/lib/utils",
+    "ui": "@/components/ui",
+    "lib": "@/lib",
+    "hooks": "@/hooks"
+  },
+  "menuColor": "default",
+  "menuAccent": "subtle",
+  "registries": {}
+}
+</file>
+
+<file path="eslint.config.mjs">
+import { defineConfig, globalIgnores } from "eslint/config";
+import nextVitals from "eslint-config-next/core-web-vitals";
+import nextTs from "eslint-config-next/typescript";
+
+const eslintConfig = defineConfig([
+  ...nextVitals,
+  ...nextTs,
+  // Override default ignores of eslint-config-next.
+  globalIgnores([
+    // Default ignores of eslint-config-next:
+    ".next/**",
+    "out/**",
+    "build/**",
+    "next-env.d.ts",
+  ]),
+]);
+
+export default eslintConfig;
+</file>
+
+<file path="next.config.ts">
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  /* config options here */
+  cacheComponents: true,
+  partialPrefetching: true,
+  turbopack: {
+    rules: {
+      "*.css": {
+        loaders: ["@tailwindcss/turbopack"],
+        as: "*.css",
+      },
+    },
+  },
+};
+
+export default nextConfig;
+</file>
+
+<file path="package.json">
+{
+  "name": "unierp",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.12.7",
+    "@supabase/supabase-js": "^2.120.0",
+    "class-variance-authority": "^0.7.1",
+    "cn": "^0.5.2",
+    "lucide-react": "^1.86.0",
+    "next": "16.4.6",
+    "next-themes": "^0.4.6",
+    "radix-ui": "^1.8.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "shadcn": "^4.23.1",
+    "sonner": "^2.0.8",
+    "tw-animate-css": "^1.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "4.3.3",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.4.6",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5"
+  }
+}
+</file>
+
+<file path="tsconfig.json">
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts",
+    "**/*.mts"
+  ],
+  "exclude": ["node_modules"]
+}
+</file>
+
+<file path="README.md">
+This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+
+## Getting Started
+
+First, run the development server:
+
+```bash
+npm run dev
+# or
+yarn dev
+# or
+pnpm dev
+# or
+bun dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+
+You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+
+This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+
+## Learn More
+
+To learn more about Next.js, take a look at the following resources:
+
+- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
+- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+
+You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+
+## Deploy on Vercel
+
+The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+
+Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+</file>
+
+</files>

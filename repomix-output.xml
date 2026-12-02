@@ -58,6 +58,9 @@ src/
       academics/
         actions.ts
         page.tsx
+      attendance/
+        actions.ts
+        page.tsx
       people/
         actions.ts
         page.tsx
@@ -79,6 +82,13 @@ src/
       confirm-delete-dialog.tsx
       departments-tab.tsx
       programs-tab.tsx
+    attendance/
+      attendance-register-tab.tsx
+      attendance-tabs.tsx
+      delete-subject-dialog.tsx
+      mark-attendance-tab.tsx
+      student-attendance-view.tsx
+      subjects-tab.tsx
     dashboard/
       dashboard-shell.tsx
       sidebar-nav.tsx
@@ -112,6 +122,7 @@ src/
       server.ts
     validations/
       academics.ts
+      attendance.ts
       onboarding.ts
       people.ts
     csv.ts
@@ -127,6 +138,7 @@ supabase/
     002_onboarding_rpc.sql
     003_academics_schema.sql
     004_people_schema.sql
+    005_attendance_schema.sql
 .env.local.example
 .gitignore
 AGENTS.md
@@ -1372,6 +1384,653 @@ export default function AcademicsPage() {
   return (
     <Suspense fallback={<AcademicsSkeleton />}>
       <AcademicsContent />
+    </Suspense>
+  );
+}
+</file>
+
+<file path="src/app/dashboard/attendance/actions.ts">
+"use server";
+
+import { revalidatePath } from "next/cache";
+import {
+  isAttendanceMarkerRole,
+  isSubjectAdminRole,
+} from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import {
+  saveAttendanceSessionSchema,
+  subjectIdSchema,
+  subjectInputSchema,
+  updateSubjectSchema,
+} from "@/lib/validations/attendance";
+import type { AttendanceStatus, Json, Profile, UserRole } from "@/types";
+
+export interface AttendanceActionResult<T = undefined> {
+  ok: boolean;
+  message: string;
+  data?: T;
+}
+
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>;
+
+interface AuthorizedContext {
+  supabase: SupabaseServerClient;
+  profile: Profile;
+}
+
+async function requireRole(
+  checkRole: (role: UserRole) => boolean,
+  deniedMessage: string
+): Promise<
+  { ok: true; ctx: AuthorizedContext } | { ok: false; message: string }
+> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { ok: false, message: "Authentication required." };
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, message: "Active profile not found." };
+  }
+
+  if (!checkRole(profile.role)) {
+    return { ok: false, message: deniedMessage };
+  }
+
+  return { ok: true, ctx: { supabase, profile } };
+}
+
+async function recordAuditLog(
+  ctx: AuthorizedContext,
+  params: {
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    old_data?: Json | null;
+    new_data?: Json | null;
+  }
+) {
+  await ctx.supabase.from("audit_logs").insert({
+    institution_id: ctx.profile.institution_id,
+    user_id: ctx.profile.id,
+    action: params.action,
+    entity_type: params.entity_type,
+    entity_id: params.entity_id,
+    old_data: params.old_data ?? null,
+    new_data: params.new_data ?? null,
+  });
+}
+
+function mapPgError(
+  error: { code?: string; message?: string },
+  duplicateMessage: string
+): string {
+  if (error.code === "23505") {
+    return duplicateMessage;
+  }
+  if (error.code === "23503") {
+    return "Referenced program, faculty, batch, or student does not exist.";
+  }
+  return error.message || "Operation failed. Please try again.";
+}
+
+function revalidateAttendancePaths() {
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/attendance");
+}
+
+// ============================================================================
+// Subjects (Courses)
+// ============================================================================
+
+export async function createSubjectAction(input: {
+  program_id: string;
+  semester: number | string;
+  code: string;
+  name: string;
+  credits: number | string;
+  faculty_id?: string;
+}): Promise<AttendanceActionResult> {
+  const auth = await requireRole(
+    isSubjectAdminRole,
+    "Only Super Admins, Principals, and HODs can manage subjects."
+  );
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = subjectInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid subject details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: program } = await supabase
+    .from("programs")
+    .select("id, code, total_semesters")
+    .eq("id", parsed.data.program_id)
+    .eq("institution_id", profile.institution_id)
+    .maybeSingle();
+
+  if (!program) {
+    return { ok: false, message: "Selected program not found." };
+  }
+
+  if (parsed.data.semester > program.total_semesters) {
+    return {
+      ok: false,
+      message: `Semester cannot exceed ${program.total_semesters} for ${program.code}.`,
+    };
+  }
+
+  if (parsed.data.faculty_id) {
+    const { data: faculty } = await supabase
+      .from("faculty")
+      .select("id")
+      .eq("id", parsed.data.faculty_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!faculty) {
+      return { ok: false, message: "Selected faculty member not found." };
+    }
+  }
+
+  const { data: inserted, error } = await supabase
+    .from("subjects")
+    .insert({
+      institution_id: profile.institution_id,
+      program_id: parsed.data.program_id,
+      semester: parsed.data.semester,
+      code: parsed.data.code,
+      name: parsed.data.name,
+      credits: parsed.data.credits,
+      faculty_id: parsed.data.faculty_id,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A subject with this code already exists in the selected program."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "subject",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidateAttendancePaths();
+  return { ok: true, message: `Subject "${inserted.code} — ${inserted.name}" added.` };
+}
+
+export async function updateSubjectAction(input: {
+  id: string;
+  program_id: string;
+  semester: number | string;
+  code: string;
+  name: string;
+  credits: number | string;
+  faculty_id?: string;
+}): Promise<AttendanceActionResult> {
+  const auth = await requireRole(
+    isSubjectAdminRole,
+    "Only Super Admins, Principals, and HODs can manage subjects."
+  );
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = updateSubjectSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid subject details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const [{ data: existing }, { data: program }] = await Promise.all([
+    supabase
+      .from("subjects")
+      .select("*")
+      .eq("id", parsed.data.id)
+      .eq("institution_id", profile.institution_id)
+      .single(),
+    supabase
+      .from("programs")
+      .select("id, code, total_semesters")
+      .eq("id", parsed.data.program_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle(),
+  ]);
+
+  if (!existing) {
+    return { ok: false, message: "Subject not found." };
+  }
+
+  if (!program) {
+    return { ok: false, message: "Selected program not found." };
+  }
+
+  if (parsed.data.semester > program.total_semesters) {
+    return {
+      ok: false,
+      message: `Semester cannot exceed ${program.total_semesters} for ${program.code}.`,
+    };
+  }
+
+  if (parsed.data.faculty_id) {
+    const { data: faculty } = await supabase
+      .from("faculty")
+      .select("id")
+      .eq("id", parsed.data.faculty_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!faculty) {
+      return { ok: false, message: "Selected faculty member not found." };
+    }
+  }
+
+  const { data: updated, error } = await supabase
+    .from("subjects")
+    .update({
+      program_id: parsed.data.program_id,
+      semester: parsed.data.semester,
+      code: parsed.data.code,
+      name: parsed.data.name,
+      credits: parsed.data.credits,
+      faculty_id: parsed.data.faculty_id,
+    })
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id)
+    .select("*")
+    .single();
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A subject with this code already exists in the selected program."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "update",
+    entity_type: "subject",
+    entity_id: updated.id,
+    old_data: existing as unknown as Json,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidateAttendancePaths();
+  return { ok: true, message: `Subject "${updated.code} — ${updated.name}" updated.` };
+}
+
+export async function deleteSubjectAction(input: {
+  id: string;
+}): Promise<AttendanceActionResult> {
+  const auth = await requireRole(
+    isSubjectAdminRole,
+    "Only Super Admins, Principals, and HODs can manage subjects."
+  );
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = subjectIdSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid subject ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("subjects")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Subject not found." };
+  }
+
+  const { error } = await supabase
+    .from("subjects")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete subject."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "subject",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidateAttendancePaths();
+  return { ok: true, message: `Subject "${existing.code} — ${existing.name}" deleted.` };
+}
+
+// ============================================================================
+// Attendance Sessions & Records (Atomic RPC)
+// ============================================================================
+
+export async function saveAttendanceSessionAction(input: {
+  batch_id: string;
+  subject_id: string;
+  session_date: string;
+  period_number: number | string;
+  topic?: string;
+  records: Array<{
+    student_id: string;
+    status: AttendanceStatus;
+    remarks?: string;
+  }>;
+}): Promise<
+  AttendanceActionResult<{
+    session_id: string;
+    is_update: boolean;
+    record_count: number;
+  }>
+> {
+  const auth = await requireRole(
+    isAttendanceMarkerRole,
+    "Only Faculty, HODs, Principals, and Super Admins can mark attendance."
+  );
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = saveAttendanceSessionSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid attendance payload.",
+    };
+  }
+
+  const { supabase } = auth.ctx;
+  const { data, error } = await supabase.rpc("save_attendance_session", {
+    p_batch_id: parsed.data.batch_id,
+    p_subject_id: parsed.data.subject_id,
+    p_session_date: parsed.data.session_date,
+    p_period_number: parsed.data.period_number,
+    p_topic: parsed.data.topic,
+    p_records: parsed.data.records as unknown as Json,
+  });
+
+  if (error || !data || typeof data !== "object" || Array.isArray(data)) {
+    return {
+      ok: false,
+      message: error?.message ?? "Failed to save attendance session.",
+    };
+  }
+
+  const result = data as {
+    session_id: string;
+    is_update: boolean;
+    record_count: number;
+  };
+
+  revalidateAttendancePaths();
+  return {
+    ok: true,
+    message: result.is_update
+      ? `Updated attendance for ${result.record_count} student(s).`
+      : `Marked attendance for ${result.record_count} student(s).`,
+    data: result,
+  };
+}
+</file>
+
+<file path="src/app/dashboard/attendance/page.tsx">
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { AttendanceTabs } from "@/components/attendance/attendance-tabs";
+import {
+  StudentAttendanceView,
+  type StudentSubjectSummary,
+} from "@/components/attendance/student-attendance-view";
+import { getDashboardContext } from "@/lib/auth/session";
+import {
+  isAttendanceMarkerRole,
+  isSubjectAdminRole,
+} from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type {
+  AttendanceSessionWithRecords,
+  SubjectWithRelations,
+} from "@/types";
+
+function AttendanceSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-64 animate-pulse rounded-md bg-muted" />
+      <div className="h-10 w-80 animate-pulse rounded-md bg-muted" />
+      <div className="h-72 animate-pulse rounded-lg border border-border bg-card" />
+    </div>
+  );
+}
+
+async function AttendanceContent() {
+  const { profile, institution } = await getDashboardContext();
+
+  if (profile.role === "accountant") {
+    redirect("/dashboard");
+  }
+
+  const rawThreshold = institution.settings?.min_attendance_percentage;
+  const minAttendancePercentage =
+    typeof rawThreshold === "number" &&
+    Number.isFinite(rawThreshold) &&
+    rawThreshold > 0 &&
+    rawThreshold <= 100
+      ? rawThreshold
+      : 75;
+
+  const supabase = await createClient();
+
+  if (profile.role === "student") {
+    const { data: linkedStudent } = await supabase
+      .from("students")
+      .select("*")
+      .eq("institution_id", institution.id)
+      .eq("profile_id", profile.id)
+      .maybeSingle();
+
+    const student =
+      linkedStudent ??
+      (
+        await supabase
+          .from("students")
+          .select("*")
+          .eq("institution_id", institution.id)
+          .ilike("email", profile.email)
+          .limit(1)
+          .maybeSingle()
+      ).data;
+    let summaries: StudentSubjectSummary[] = [];
+
+    if (student) {
+      const [{ data: subjects }, { data: sessions }] = await Promise.all([
+        supabase
+          .from("subjects")
+          .select("*")
+          .eq("institution_id", institution.id)
+          .order("code", { ascending: true }),
+        supabase
+          .from("attendance_sessions")
+          .select(
+            "id, subject_id, records:attendance_records(student_id, status)"
+          )
+          .eq("institution_id", institution.id),
+      ]);
+
+      const subjectLookup = new Map(
+        (subjects ?? []).map((s) => [s.id, s])
+      );
+      const tally = new Map<string, { total: number; attended: number }>();
+
+      for (const session of sessions ?? []) {
+        const matchingRecords = (
+          session.records as Array<{ student_id: string; status: string }>
+        ).filter((r) => r.student_id === student.id);
+
+        if (matchingRecords.length === 0) continue;
+
+        const bucket = tally.get(session.subject_id) ?? {
+          total: 0,
+          attended: 0,
+        };
+        for (const rec of matchingRecords) {
+          bucket.total += 1;
+          if (rec.status === "present" || rec.status === "late") {
+            bucket.attended += 1;
+          }
+        }
+        tally.set(session.subject_id, bucket);
+      }
+
+      summaries = Array.from(tally.entries()).map(([subjectId, counts]) => {
+        const subject = subjectLookup.get(subjectId);
+        return {
+          subjectId,
+          code: subject?.code ?? "SUBJ",
+          name: subject?.name ?? "Unknown Subject",
+          totalClasses: counts.total,
+          attended: counts.attended,
+          percentage:
+            counts.total > 0
+              ? Math.round((counts.attended / counts.total) * 1000) / 10
+              : null,
+        };
+      });
+    }
+
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            My Attendance
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Read-only attendance summary for {institution.name}.
+          </p>
+        </div>
+
+        <StudentAttendanceView
+          studentName={student?.full_name ?? null}
+          rollNumber={student?.roll_number ?? null}
+          minAttendancePercentage={minAttendancePercentage}
+          summaries={summaries}
+        />
+      </div>
+    );
+  }
+
+  if (!isAttendanceMarkerRole(profile.role)) {
+    redirect("/dashboard");
+  }
+
+  const canManageSubjects = isSubjectAdminRole(profile.role);
+
+  const [batchesRes, programsRes, facultyRes, subjectsRes, studentsRes, sessionsRes] =
+    await Promise.all([
+      supabase
+        .from("batches")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .order("name", { ascending: true }),
+      supabase
+        .from("programs")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .order("name", { ascending: true }),
+      supabase
+        .from("faculty")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .eq("is_active", true)
+        .order("full_name", { ascending: true }),
+      supabase
+        .from("subjects")
+        .select(
+          "*, program:programs(id, name, code, total_semesters), faculty:faculty(id, full_name, employee_code)"
+        )
+        .eq("institution_id", institution.id)
+        .order("semester", { ascending: true })
+        .order("code", { ascending: true }),
+      supabase
+        .from("students")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .order("roll_number", { ascending: true }),
+      supabase
+        .from("attendance_sessions")
+        .select(
+          "*, records:attendance_records(id, student_id, status, remarks)"
+        )
+        .eq("institution_id", institution.id)
+        .order("session_date", { ascending: false }),
+    ]);
+
+  const todayDate = new Date().toISOString().slice(0, 10);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          Attendance &amp; Subjects
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          Mark daily batch attendance, monitor shortage thresholds, and manage
+          course subjects for {institution.name}.
+        </p>
+      </div>
+
+      <AttendanceTabs
+        batches={batchesRes.data ?? []}
+        programs={programsRes.data ?? []}
+        faculty={facultyRes.data ?? []}
+        subjects={(subjectsRes.data ?? []) as SubjectWithRelations[]}
+        students={studentsRes.data ?? []}
+        sessions={(sessionsRes.data ?? []) as AttendanceSessionWithRecords[]}
+        minAttendancePercentage={minAttendancePercentage}
+        canManageSubjects={canManageSubjects}
+        todayDate={todayDate}
+      />
+    </div>
+  );
+}
+
+export default function AttendancePage() {
+  return (
+    <Suspense fallback={<AttendanceSkeleton />}>
+      <AttendanceContent />
     </Suspense>
   );
 }
@@ -3738,6 +4397,1599 @@ export function ProgramsTab({
           title="Delete Program"
           description={`Delete "${deleteTarget.name}" (${deleteTarget.code})? Any batches linked to this program will also be removed.`}
           onConfirm={() => deleteProgramAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/attendance/attendance-register-tab.tsx">
+"use client";
+
+import { useMemo, useState } from "react";
+import { AlertTriangle, CheckCircle2, Download } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type {
+  AttendanceSessionWithRecords,
+  Batch,
+  Student,
+  SubjectWithRelations,
+} from "@/types";
+
+interface AttendanceRegisterTabProps {
+  batches: Batch[];
+  subjects: SubjectWithRelations[];
+  students: Student[];
+  sessions: AttendanceSessionWithRecords[];
+  minAttendancePercentage: number;
+}
+
+interface StudentReportRow {
+  studentId: string;
+  rollNumber: string;
+  fullName: string;
+  batchName: string;
+  totalClasses: number;
+  attended: number;
+  percentage: number | null;
+  isShortage: boolean;
+}
+
+function escapeCsvCell(value: string | number): string {
+  const str = String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function AttendanceRegisterTab({
+  batches,
+  subjects,
+  students,
+  sessions,
+  minAttendancePercentage,
+}: AttendanceRegisterTabProps) {
+  const [batchFilter, setBatchFilter] = useState<string>(
+    batches[0]?.id ?? "all"
+  );
+  const [subjectFilter, setSubjectFilter] = useState<string>("all");
+  const [belowThresholdOnly, setBelowThresholdOnly] = useState(false);
+
+  const selectedBatch = batches.find((b) => b.id === batchFilter) ?? null;
+
+  const filterableSubjects = useMemo(() => {
+    if (!selectedBatch) return subjects;
+    return subjects.filter(
+      (subj) =>
+        subj.program_id === selectedBatch.program_id &&
+        subj.semester === selectedBatch.semester
+    );
+  }, [subjects, selectedBatch]);
+
+  const activeSubjectFilter =
+    subjectFilter === "all" ||
+    filterableSubjects.some((s) => s.id === subjectFilter)
+      ? subjectFilter
+      : "all";
+
+  const handleBatchFilterChange = (nextBatchId: string) => {
+    setBatchFilter(nextBatchId);
+    setSubjectFilter("all");
+  };
+
+  const batchMap = useMemo(
+    () => new Map(batches.map((b) => [b.id, b.name])),
+    [batches]
+  );
+
+  const reportRows = useMemo<StudentReportRow[]>(() => {
+    const filteredSessions = sessions.filter((session) => {
+      if (batchFilter !== "all" && session.batch_id !== batchFilter) {
+        return false;
+      }
+      if (
+        activeSubjectFilter !== "all" &&
+        session.subject_id !== activeSubjectFilter
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const statsMap = new Map<string, { total: number; attended: number }>();
+
+    for (const session of filteredSessions) {
+      for (const record of session.records) {
+        const entry = statsMap.get(record.student_id) ?? {
+          total: 0,
+          attended: 0,
+        };
+        entry.total += 1;
+        if (record.status === "present" || record.status === "late") {
+          entry.attended += 1;
+        }
+        statsMap.set(record.student_id, entry);
+      }
+    }
+
+    const targetStudents = students.filter((student) => {
+      if (student.status !== "active") return false;
+      if (batchFilter === "all") return student.batch_id !== null;
+      return student.batch_id === batchFilter;
+    });
+
+    const rows = targetStudents.map((student) => {
+      const counts = statsMap.get(student.id) ?? { total: 0, attended: 0 };
+      const percentage =
+        counts.total > 0
+          ? Math.round((counts.attended / counts.total) * 1000) / 10
+          : null;
+      const isShortage =
+        percentage !== null && percentage < minAttendancePercentage;
+
+      return {
+        studentId: student.id,
+        rollNumber: student.roll_number,
+        fullName: student.full_name,
+        batchName: student.batch_id
+          ? (batchMap.get(student.batch_id) ?? "—")
+          : "Unassigned",
+        totalClasses: counts.total,
+        attended: counts.attended,
+        percentage,
+        isShortage,
+      };
+    });
+
+    if (belowThresholdOnly) {
+      return rows.filter((row) => row.isShortage);
+    }
+
+    return rows;
+  }, [
+    sessions,
+    students,
+    batchFilter,
+    activeSubjectFilter,
+    belowThresholdOnly,
+    minAttendancePercentage,
+    batchMap,
+  ]);
+
+  const shortageCount = useMemo(
+    () => reportRows.filter((r) => r.isShortage).length,
+    [reportRows]
+  );
+
+  const handleExportCsv = () => {
+    const selectedSubjectLabel =
+      activeSubjectFilter === "all"
+        ? "All Subjects"
+        : (subjects.find((s) => s.id === activeSubjectFilter)?.code ??
+          "Subject");
+
+    const header = [
+      "Roll Number",
+      "Full Name",
+      "Batch",
+      "Subject Scope",
+      "Total Classes",
+      "Attended (Present + Late)",
+      "Attendance %",
+      "Threshold %",
+      "Status",
+    ];
+
+    const lines = [
+      header.map(escapeCsvCell).join(","),
+      ...reportRows.map((row) =>
+        [
+          row.rollNumber,
+          row.fullName,
+          row.batchName,
+          selectedSubjectLabel,
+          row.totalClasses,
+          row.attended,
+          row.percentage !== null ? `${row.percentage.toFixed(1)}%` : "N/A",
+          `${minAttendancePercentage}%`,
+          row.percentage === null
+            ? "No Classes"
+            : row.isShortage
+              ? "Shortage"
+              : "Eligible",
+        ]
+          .map(escapeCsvCell)
+          .join(",")
+      ),
+    ];
+
+    const blob = new Blob([lines.join("\n")], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "attendance-register.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">
+            Attendance Register &amp; Shortage Report
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            Minimum required attendance threshold:{" "}
+            <span className="font-medium text-foreground">
+              {minAttendancePercentage}%
+            </span>{" "}
+            (Present and Late count as attended).
+          </p>
+        </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleExportCsv}
+          disabled={reportRows.length === 0}
+          className="gap-1.5"
+        >
+          <Download className="size-4" />
+          Export CSV
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-3 lg:items-end">
+        <div className="space-y-1.5">
+          <Label htmlFor="reg-batch">Batch</Label>
+          <Select value={batchFilter} onValueChange={handleBatchFilterChange}>
+            <SelectTrigger id="reg-batch" className="w-full">
+              <SelectValue placeholder="Filter by batch" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Batches</SelectItem>
+              {batches.map((batch) => (
+                <SelectItem key={batch.id} value={batch.id}>
+                  {batch.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="reg-subject">Subject</Label>
+          <Select
+            value={activeSubjectFilter}
+            onValueChange={setSubjectFilter}
+          >
+            <SelectTrigger id="reg-subject" className="w-full">
+              <SelectValue placeholder="All Subjects" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Subjects</SelectItem>
+              {filterableSubjects.map((subject) => (
+                <SelectItem key={subject.id} value={subject.id}>
+                  {subject.code} — {subject.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2 lg:col-span-1 lg:justify-end">
+          <Button
+            type="button"
+            variant={belowThresholdOnly ? "destructive" : "outline"}
+            size="sm"
+            onClick={() => setBelowThresholdOnly((prev) => !prev)}
+            className="gap-1.5"
+          >
+            <AlertTriangle className="size-4" />
+            <span>
+              Below Threshold Only
+              {!belowThresholdOnly && shortageCount > 0
+                ? ` (${shortageCount})`
+                : ""}
+            </span>
+          </Button>
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Roll Number</TableHead>
+              <TableHead>Student Name</TableHead>
+              <TableHead>Batch</TableHead>
+              <TableHead className="text-right">Total Classes</TableHead>
+              <TableHead className="text-right">Attended</TableHead>
+              <TableHead className="text-right">Attendance %</TableHead>
+              <TableHead>Standing</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {reportRows.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={7}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  {belowThresholdOnly
+                    ? "No students are currently below the attendance threshold."
+                    : "No matching student attendance data found."}
+                </TableCell>
+              </TableRow>
+            ) : (
+              reportRows.map((row) => (
+                <TableRow
+                  key={row.studentId}
+                  className={
+                    row.isShortage ? "bg-destructive/5" : undefined
+                  }
+                >
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {row.rollNumber}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">{row.fullName}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {row.batchName}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs">
+                    {row.totalClasses}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs">
+                    {row.attended}
+                  </TableCell>
+                  <TableCell className="text-right font-mono text-xs font-semibold">
+                    {row.percentage !== null
+                      ? `${row.percentage.toFixed(1)}%`
+                      : "N/A"}
+                  </TableCell>
+                  <TableCell>
+                    {row.percentage === null ? (
+                      <Badge
+                        variant="outline"
+                        className="text-muted-foreground"
+                      >
+                        No Classes
+                      </Badge>
+                    ) : row.isShortage ? (
+                      <Badge variant="destructive" className="gap-1">
+                        <AlertTriangle className="size-3" />
+                        Shortage
+                      </Badge>
+                    ) : (
+                      <Badge
+                        variant="outline"
+                        className="gap-1 border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                      >
+                        <CheckCircle2 className="size-3" />
+                        Eligible
+                      </Badge>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/attendance/attendance-tabs.tsx">
+"use client";
+
+import { AttendanceRegisterTab } from "@/components/attendance/attendance-register-tab";
+import { MarkAttendanceTab } from "@/components/attendance/mark-attendance-tab";
+import { SubjectsTab } from "@/components/attendance/subjects-tab";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type {
+  AttendanceSessionWithRecords,
+  Batch,
+  Faculty,
+  Program,
+  Student,
+  SubjectWithRelations,
+} from "@/types";
+
+interface AttendanceTabsProps {
+  batches: Batch[];
+  programs: Program[];
+  faculty: Faculty[];
+  subjects: SubjectWithRelations[];
+  students: Student[];
+  sessions: AttendanceSessionWithRecords[];
+  minAttendancePercentage: number;
+  canManageSubjects: boolean;
+  todayDate: string;
+}
+
+export function AttendanceTabs({
+  batches,
+  programs,
+  faculty,
+  subjects,
+  students,
+  sessions,
+  minAttendancePercentage,
+  canManageSubjects,
+  todayDate,
+}: AttendanceTabsProps) {
+  return (
+    <Tabs defaultValue="mark" className="space-y-4">
+      <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1 sm:w-fit">
+        <TabsTrigger value="mark">Mark Attendance</TabsTrigger>
+        <TabsTrigger value="register">
+          Register &amp; Shortage Report
+        </TabsTrigger>
+        <TabsTrigger value="subjects">
+          Subjects ({subjects.length})
+        </TabsTrigger>
+      </TabsList>
+
+      <TabsContent value="mark">
+        <MarkAttendanceTab
+          batches={batches}
+          subjects={subjects}
+          students={students}
+          sessions={sessions}
+          todayDate={todayDate}
+        />
+      </TabsContent>
+
+      <TabsContent value="register">
+        <AttendanceRegisterTab
+          batches={batches}
+          subjects={subjects}
+          students={students}
+          sessions={sessions}
+          minAttendancePercentage={minAttendancePercentage}
+        />
+      </TabsContent>
+
+      <TabsContent value="subjects">
+        <SubjectsTab
+          subjects={subjects}
+          programs={programs}
+          faculty={faculty}
+          canManage={canManageSubjects}
+        />
+      </TabsContent>
+    </Tabs>
+  );
+}
+</file>
+
+<file path="src/components/attendance/delete-subject-dialog.tsx">
+"use client";
+
+import { useTransition } from "react";
+import { toast } from "sonner";
+import type { AttendanceActionResult } from "@/app/dashboard/attendance/actions";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+interface DeleteSubjectDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description: string;
+  onConfirm: () => Promise<AttendanceActionResult>;
+}
+
+export function DeleteSubjectDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  onConfirm,
+}: DeleteSubjectDialogProps) {
+  const [isPending, startTransition] = useTransition();
+
+  const handleConfirm = () => {
+    startTransition(async () => {
+      const result = await onConfirm();
+      if (result.ok) {
+        toast.success(result.message);
+        onOpenChange(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={handleConfirm}
+            disabled={isPending}
+          >
+            {isPending ? "Deleting..." : "Delete"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+</file>
+
+<file path="src/components/attendance/mark-attendance-tab.tsx">
+"use client";
+
+import { useMemo, useState, useTransition } from "react";
+import { CheckCheck, Save } from "lucide-react";
+import { toast } from "sonner";
+import { saveAttendanceSessionAction } from "@/app/dashboard/attendance/actions";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { ATTENDANCE_STATUSES } from "@/lib/validations/attendance";
+import { cn } from "@/lib/utils";
+import type {
+  AttendanceSessionWithRecords,
+  AttendanceStatus,
+  Batch,
+  Student,
+  SubjectWithRelations,
+} from "@/types";
+
+interface MarkAttendanceTabProps {
+  batches: Batch[];
+  subjects: SubjectWithRelations[];
+  students: Student[];
+  sessions: AttendanceSessionWithRecords[];
+  todayDate: string;
+}
+
+const STATUS_LABEL: Record<AttendanceStatus, string> = {
+  present: "Present",
+  absent: "Absent",
+  late: "Late",
+  excused: "Excused",
+};
+
+const STATUS_BUTTON_STYLE: Record<AttendanceStatus, string> = {
+  present:
+    "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700 hover:text-white",
+  absent:
+    "border-destructive bg-destructive text-white hover:bg-destructive/90 hover:text-white",
+  late: "border-amber-600 bg-amber-600 text-white hover:bg-amber-700 hover:text-white",
+  excused:
+    "border-slate-600 bg-slate-600 text-white hover:bg-slate-700 hover:text-white",
+};
+
+interface MarkAttendanceSheetProps {
+  batchId: string;
+  subjectId: string;
+  sessionDate: string;
+  periodNumber: number;
+  batchStudents: Student[];
+  existingSession: AttendanceSessionWithRecords | null;
+}
+
+function MarkAttendanceSheet({
+  batchId,
+  subjectId,
+  sessionDate,
+  periodNumber,
+  batchStudents,
+  existingSession,
+}: MarkAttendanceSheetProps) {
+  const [topic, setTopic] = useState(existingSession?.topic ?? "");
+  const [statuses, setStatuses] = useState<Record<string, AttendanceStatus>>(
+    () => {
+      const existingMap = new Map(
+        (existingSession?.records ?? []).map((r) => [r.student_id, r.status])
+      );
+      const initial: Record<string, AttendanceStatus> = {};
+      for (const student of batchStudents) {
+        initial[student.id] = existingMap.get(student.id) ?? "present";
+      }
+      return initial;
+    }
+  );
+  const [remarks, setRemarks] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const record of existingSession?.records ?? []) {
+      if (record.remarks) {
+        initial[record.student_id] = record.remarks;
+      }
+    }
+    return initial;
+  });
+  const [isPending, startTransition] = useTransition();
+
+  const summary = useMemo(() => {
+    const counts: Record<AttendanceStatus, number> = {
+      present: 0,
+      absent: 0,
+      late: 0,
+      excused: 0,
+    };
+    for (const student of batchStudents) {
+      const st = statuses[student.id] ?? "present";
+      counts[st] += 1;
+    }
+    return counts;
+  }, [batchStudents, statuses]);
+
+  const handleMarkAllPresent = () => {
+    const next: Record<string, AttendanceStatus> = {};
+    for (const student of batchStudents) {
+      next[student.id] = "present";
+    }
+    setStatuses(next);
+  };
+
+  const handleSave = () => {
+    startTransition(async () => {
+      const result = await saveAttendanceSessionAction({
+        batch_id: batchId,
+        subject_id: subjectId,
+        session_date: sessionDate,
+        period_number: periodNumber,
+        topic,
+        records: batchStudents.map((student) => ({
+          student_id: student.id,
+          status: statuses[student.id] ?? "present",
+          remarks: remarks[student.id] ?? "",
+        })),
+      });
+
+      if (result.ok) {
+        toast.success(result.message);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 md:items-end">
+        <div className="space-y-1.5">
+          <Label htmlFor="att-topic">
+            Session Topic{" "}
+            <span className="text-muted-foreground">(Optional)</span>
+          </Label>
+          <Input
+            id="att-topic"
+            placeholder="e.g. Binary Search Trees & Traversals"
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 md:justify-end">
+          {existingSession && (
+            <Badge variant="secondary" className="text-xs">
+              Editing Existing Session
+            </Badge>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={handleMarkAllPresent}
+            disabled={batchStudents.length === 0 || isPending}
+            className="gap-1.5"
+          >
+            <CheckCheck className="size-4" />
+            Mark All Present
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={handleSave}
+            disabled={batchStudents.length === 0 || isPending}
+            className="gap-1.5"
+          >
+            <Save className="size-4" />
+            {isPending
+              ? "Saving..."
+              : existingSession
+                ? "Update Attendance"
+                : "Save Attendance"}
+          </Button>
+        </div>
+      </div>
+
+      {batchStudents.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Badge variant="outline">Total: {batchStudents.length}</Badge>
+          <Badge variant="secondary">Present: {summary.present}</Badge>
+          <Badge variant="outline" className="text-destructive">
+            Absent: {summary.absent}
+          </Badge>
+          <Badge variant="outline">Late: {summary.late}</Badge>
+          <Badge variant="outline">Excused: {summary.excused}</Badge>
+        </div>
+      )}
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Roll No</TableHead>
+              <TableHead>Student Name</TableHead>
+              <TableHead>Attendance Status</TableHead>
+              <TableHead>Remarks</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {batchStudents.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={4}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No active students enrolled in this batch.
+                </TableCell>
+              </TableRow>
+            ) : (
+              batchStudents.map((student) => {
+                const currentStatus = statuses[student.id] ?? "present";
+                return (
+                  <TableRow key={student.id}>
+                    <TableCell>
+                      <Badge variant="outline" className="font-mono">
+                        {student.roll_number}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="font-medium">
+                      {student.full_name}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1.5">
+                        {ATTENDANCE_STATUSES.map((statusOption) => {
+                          const isSelected = currentStatus === statusOption;
+                          return (
+                            <Button
+                              key={statusOption}
+                              type="button"
+                              size="xs"
+                              variant={isSelected ? "default" : "outline"}
+                              onClick={() =>
+                                setStatuses((prev) => ({
+                                  ...prev,
+                                  [student.id]: statusOption,
+                                }))
+                              }
+                              className={cn(
+                                "h-7 px-2.5 text-xs",
+                                isSelected && STATUS_BUTTON_STYLE[statusOption]
+                              )}
+                            >
+                              {STATUS_LABEL[statusOption]}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    </TableCell>
+                    <TableCell className="min-w-40">
+                      <Input
+                        placeholder="Optional note"
+                        value={remarks[student.id] ?? ""}
+                        onChange={(e) =>
+                          setRemarks((prev) => ({
+                            ...prev,
+                            [student.id]: e.target.value,
+                          }))
+                        }
+                        className="h-8 text-xs"
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
+            )}
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+  );
+}
+
+export function MarkAttendanceTab({
+  batches,
+  subjects,
+  students,
+  sessions,
+  todayDate,
+}: MarkAttendanceTabProps) {
+  const [batchId, setBatchId] = useState(batches[0]?.id ?? "");
+  const [sessionDate, setSessionDate] = useState(todayDate);
+  const [periodNumber, setPeriodNumber] = useState("1");
+
+  const selectedBatch = batches.find((b) => b.id === batchId) ?? null;
+
+  const eligibleSubjects = useMemo(() => {
+    if (!selectedBatch) return [];
+    return subjects.filter(
+      (subj) =>
+        subj.program_id === selectedBatch.program_id &&
+        subj.semester === selectedBatch.semester
+    );
+  }, [subjects, selectedBatch]);
+
+  const [subjectId, setSubjectId] = useState(() => {
+    const firstBatch = batches[0];
+    if (!firstBatch) return "";
+    return (
+      subjects.find(
+        (s) =>
+          s.program_id === firstBatch.program_id &&
+          s.semester === firstBatch.semester
+      )?.id ?? ""
+    );
+  });
+
+  const activeSubjectId = eligibleSubjects.some((s) => s.id === subjectId)
+    ? subjectId
+    : (eligibleSubjects[0]?.id ?? "");
+
+  const handleBatchChange = (nextBatchId: string) => {
+    setBatchId(nextBatchId);
+    const nextBatch = batches.find((b) => b.id === nextBatchId);
+    if (!nextBatch) {
+      setSubjectId("");
+      return;
+    }
+    const matchingSubject = subjects.find(
+      (s) =>
+        s.program_id === nextBatch.program_id &&
+        s.semester === nextBatch.semester
+    );
+    setSubjectId(matchingSubject?.id ?? "");
+  };
+
+  const batchStudents = useMemo(
+    () =>
+      students.filter(
+        (s) => s.batch_id === batchId && s.status === "active"
+      ),
+    [students, batchId]
+  );
+
+  const parsedPeriod = Number(periodNumber) || 1;
+  const existingSession = useMemo(() => {
+    if (!batchId || !activeSubjectId || !sessionDate) return null;
+    return (
+      sessions.find(
+        (sess) =>
+          sess.batch_id === batchId &&
+          sess.subject_id === activeSubjectId &&
+          sess.session_date === sessionDate &&
+          sess.period_number === parsedPeriod
+      ) ?? null
+    );
+  }, [sessions, batchId, activeSubjectId, sessionDate, parsedPeriod]);
+
+  const sheetKey = [
+    batchId,
+    activeSubjectId,
+    sessionDate,
+    parsedPeriod,
+    existingSession?.id ?? "new",
+    existingSession?.topic ?? "",
+    existingSession?.records
+      .map((r) => `${r.student_id}:${r.status}`)
+      .join(",") ?? "",
+  ].join("|");
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-base font-semibold">Mark Batch Attendance</h2>
+        <p className="text-sm text-muted-foreground">
+          Select a batch, subject, date, and period to record or update student
+          attendance.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="space-y-1.5">
+          <Label htmlFor="mark-batch">Batch</Label>
+          <Select value={batchId} onValueChange={handleBatchChange}>
+            <SelectTrigger id="mark-batch" className="w-full">
+              <SelectValue placeholder="Select batch" />
+            </SelectTrigger>
+            <SelectContent>
+              {batches.map((batch) => (
+                <SelectItem key={batch.id} value={batch.id}>
+                  {batch.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mark-subject">Subject</Label>
+          <Select
+            value={activeSubjectId}
+            onValueChange={setSubjectId}
+            disabled={eligibleSubjects.length === 0}
+          >
+            <SelectTrigger id="mark-subject" className="w-full">
+              <SelectValue
+                placeholder={
+                  eligibleSubjects.length === 0
+                    ? "No subjects for batch"
+                    : "Select subject"
+                }
+              />
+            </SelectTrigger>
+            <SelectContent>
+              {eligibleSubjects.map((subject) => (
+                <SelectItem key={subject.id} value={subject.id}>
+                  {subject.code} — {subject.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mark-date">Date</Label>
+          <Input
+            id="mark-date"
+            type="date"
+            value={sessionDate}
+            onChange={(e) => setSessionDate(e.target.value)}
+          />
+        </div>
+
+        <div className="space-y-1.5">
+          <Label htmlFor="mark-period">Period (1–12)</Label>
+          <Select value={periodNumber} onValueChange={setPeriodNumber}>
+            <SelectTrigger id="mark-period" className="w-full">
+              <SelectValue placeholder="Period" />
+            </SelectTrigger>
+            <SelectContent>
+              {Array.from({ length: 12 }, (_, idx) => String(idx + 1)).map(
+                (p) => (
+                  <SelectItem key={p} value={p}>
+                    Period {p}
+                  </SelectItem>
+                )
+              )}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {!batchId ? (
+        <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          Create a batch in Academics before marking attendance.
+        </div>
+      ) : !activeSubjectId ? (
+        <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          No subjects found for this batch&apos;s program and semester. Add a
+          subject in the Subjects tab first.
+        </div>
+      ) : (
+        <MarkAttendanceSheet
+          key={sheetKey}
+          batchId={batchId}
+          subjectId={activeSubjectId}
+          sessionDate={sessionDate}
+          periodNumber={parsedPeriod}
+          batchStudents={batchStudents}
+          existingSession={existingSession}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/attendance/student-attendance-view.tsx">
+import { AlertTriangle, CheckCircle2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+
+export interface StudentSubjectSummary {
+  subjectId: string;
+  code: string;
+  name: string;
+  totalClasses: number;
+  attended: number;
+  percentage: number | null;
+}
+
+interface StudentAttendanceViewProps {
+  studentName: string | null;
+  rollNumber: string | null;
+  minAttendancePercentage: number;
+  summaries: StudentSubjectSummary[];
+}
+
+export function StudentAttendanceView({
+  studentName,
+  rollNumber,
+  minAttendancePercentage,
+  summaries,
+}: StudentAttendanceViewProps) {
+  if (!studentName) {
+    return (
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Personal Attendance</CardTitle>
+          <CardDescription>
+            Your user account is not yet linked to a student enrollment record.
+            Contact your administrator to link your profile.
+          </CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+
+  const totalClasses = summaries.reduce((acc, s) => acc + s.totalClasses, 0);
+  const totalAttended = summaries.reduce((acc, s) => acc + s.attended, 0);
+  const overallPercentage =
+    totalClasses > 0
+      ? Math.round((totalAttended / totalClasses) * 1000) / 10
+      : null;
+  const overallShortage =
+    overallPercentage !== null && overallPercentage < minAttendancePercentage;
+
+  return (
+    <div className="space-y-6">
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+          <div>
+            <CardTitle className="text-lg">
+              {studentName} ({rollNumber})
+            </CardTitle>
+            <CardDescription>
+              Required threshold: {minAttendancePercentage}%
+            </CardDescription>
+          </div>
+          <div className="text-right">
+            <div className="text-2xl font-semibold tracking-tight">
+              {overallPercentage !== null
+                ? `${overallPercentage.toFixed(1)}%`
+                : "N/A"}
+            </div>
+            {overallPercentage !== null &&
+              (overallShortage ? (
+                <Badge variant="destructive" className="mt-1 gap-1">
+                  <AlertTriangle className="size-3" />
+                  Shortage
+                </Badge>
+              ) : (
+                <Badge
+                  variant="outline"
+                  className="mt-1 gap-1 border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                >
+                  <CheckCircle2 className="size-3" />
+                  Eligible
+                </Badge>
+              ))}
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="rounded-lg border border-border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Code</TableHead>
+                  <TableHead>Subject</TableHead>
+                  <TableHead className="text-right">Total</TableHead>
+                  <TableHead className="text-right">Attended</TableHead>
+                  <TableHead className="text-right">Percentage</TableHead>
+                  <TableHead>Status</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {summaries.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={6}
+                      className="h-24 text-center text-muted-foreground"
+                    >
+                      No attendance sessions recorded yet.
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  summaries.map((item) => {
+                    const isShortage =
+                      item.percentage !== null &&
+                      item.percentage < minAttendancePercentage;
+                    return (
+                      <TableRow key={item.subjectId}>
+                        <TableCell>
+                          <Badge variant="outline" className="font-mono">
+                            {item.code}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="font-medium">
+                          {item.name}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {item.totalClasses}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs">
+                          {item.attended}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs font-semibold">
+                          {item.percentage !== null
+                            ? `${item.percentage.toFixed(1)}%`
+                            : "N/A"}
+                        </TableCell>
+                        <TableCell>
+                          {item.percentage === null ? (
+                            <Badge variant="outline">No Classes</Badge>
+                          ) : isShortage ? (
+                            <Badge variant="destructive">Shortage</Badge>
+                          ) : (
+                            <Badge variant="secondary">Eligible</Badge>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/attendance/subjects-tab.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { Lock, Pencil, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createSubjectAction,
+  deleteSubjectAction,
+  updateSubjectAction,
+} from "@/app/dashboard/attendance/actions";
+import { DeleteSubjectDialog } from "@/components/attendance/delete-subject-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { Faculty, Program, SubjectWithRelations } from "@/types";
+
+interface SubjectsTabProps {
+  subjects: SubjectWithRelations[];
+  programs: Program[];
+  faculty: Faculty[];
+  canManage: boolean;
+}
+
+export function SubjectsTab({
+  subjects,
+  programs,
+  faculty,
+  canManage,
+}: SubjectsTabProps) {
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<SubjectWithRelations | null>(null);
+  const [deleteTarget, setDeleteTarget] =
+    useState<SubjectWithRelations | null>(null);
+
+  const [programId, setProgramId] = useState("");
+  const [semester, setSemester] = useState("1");
+  const [code, setCode] = useState("");
+  const [name, setName] = useState("");
+  const [credits, setCredits] = useState("3.0");
+  const [facultyId, setFacultyId] = useState("none");
+  const [isPending, startTransition] = useTransition();
+
+  const selectedProgram = programs.find((p) => p.id === programId);
+
+  const openCreate = () => {
+    setEditing(null);
+    setProgramId(programs[0]?.id ?? "");
+    setSemester("1");
+    setCode("");
+    setName("");
+    setCredits("3.0");
+    setFacultyId("none");
+    setFormOpen(true);
+  };
+
+  const openEdit = (subject: SubjectWithRelations) => {
+    setEditing(subject);
+    setProgramId(subject.program_id);
+    setSemester(String(subject.semester));
+    setCode(subject.code);
+    setName(subject.name);
+    setCredits(String(subject.credits));
+    setFacultyId(subject.faculty_id ?? "none");
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!programId) {
+      toast.error("Please select a program.");
+      return;
+    }
+
+    startTransition(async () => {
+      const payload = {
+        program_id: programId,
+        semester,
+        code,
+        name,
+        credits,
+        faculty_id: facultyId === "none" ? "" : facultyId,
+      };
+
+      const result = editing
+        ? await updateSubjectAction({ id: editing.id, ...payload })
+        : await createSubjectAction(payload);
+
+      if (result.ok) {
+        toast.success(result.message);
+        setFormOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      {!canManage && (
+        <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/40 px-4 py-3 text-sm text-muted-foreground">
+          <Lock className="size-4 shrink-0" />
+          <span>
+            Read-only view. Only Super Admins, Principals, and HODs can create,
+            edit, or delete subjects.
+          </span>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Subjects (Courses)</h2>
+          <p className="text-sm text-muted-foreground">
+            Configure subjects per program and semester, and assign course
+            faculty.
+          </p>
+        </div>
+
+        {canManage && (
+          <Button
+            size="sm"
+            onClick={openCreate}
+            disabled={programs.length === 0}
+            className="gap-1.5"
+          >
+            <Plus className="size-4" />
+            Add Subject
+          </Button>
+        )}
+      </div>
+
+      {canManage && programs.length === 0 && (
+        <p className="rounded-md border border-dashed border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Create at least one program in Academics before adding subjects.
+        </p>
+      )}
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Code</TableHead>
+              <TableHead>Subject Name</TableHead>
+              <TableHead>Program</TableHead>
+              <TableHead>Semester</TableHead>
+              <TableHead>Credits</TableHead>
+              <TableHead>Assigned Faculty</TableHead>
+              {canManage && <TableHead className="text-right">Actions</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {subjects.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={canManage ? 7 : 6}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  No subjects configured yet.
+                </TableCell>
+              </TableRow>
+            ) : (
+              subjects.map((subject) => (
+                <TableRow key={subject.id}>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {subject.code}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">{subject.name}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {subject.program
+                      ? `${subject.program.name} (${subject.program.code})`
+                      : "—"}
+                  </TableCell>
+                  <TableCell>Sem {subject.semester}</TableCell>
+                  <TableCell>{Number(subject.credits).toFixed(1)}</TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {subject.faculty
+                      ? `${subject.faculty.full_name} (${subject.faculty.employee_code})`
+                      : "Unassigned"}
+                  </TableCell>
+                  {canManage && (
+                    <TableCell className="text-right">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Edit ${subject.name}`}
+                          onClick={() => openEdit(subject)}
+                        >
+                          <Pencil className="size-4" />
+                        </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Delete ${subject.name}`}
+                          onClick={() => setDeleteTarget(subject)}
+                        >
+                          <Trash2 className="size-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </TableCell>
+                  )}
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent className="max-w-lg">
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing ? "Edit Subject" : "Add Subject"}
+              </DialogTitle>
+              <DialogDescription>
+                {editing
+                  ? "Update subject details or assigned faculty."
+                  : "Create a new subject under a program and semester."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="subj-program">Program</Label>
+                  <Select value={programId} onValueChange={setProgramId}>
+                    <SelectTrigger id="subj-program" className="w-full">
+                      <SelectValue placeholder="Select program" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {programs.map((program) => (
+                        <SelectItem key={program.id} value={program.id}>
+                          {program.name} ({program.code})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="subj-semester">Semester</Label>
+                  <Input
+                    id="subj-semester"
+                    type="number"
+                    min={1}
+                    max={selectedProgram?.total_semesters ?? 20}
+                    value={semester}
+                    onChange={(e) => setSemester(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="subj-code">Subject Code</Label>
+                  <Input
+                    id="subj-code"
+                    placeholder="CS301"
+                    value={code}
+                    onChange={(e) => setCode(e.target.value.toUpperCase())}
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="subj-credits">Credits</Label>
+                  <Input
+                    id="subj-credits"
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    max={20}
+                    value={credits}
+                    onChange={(e) => setCredits(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="subj-name">Subject Name</Label>
+                <Input
+                  id="subj-name"
+                  placeholder="Data Structures & Algorithms"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="subj-faculty">Assigned Faculty</Label>
+                <Select value={facultyId} onValueChange={setFacultyId}>
+                  <SelectTrigger id="subj-faculty" className="w-full">
+                    <SelectValue placeholder="Select faculty (optional)" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">Unassigned</SelectItem>
+                    {faculty.map((member) => (
+                      <SelectItem key={member.id} value={member.id}>
+                        {member.full_name} ({member.employee_code})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFormOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending
+                  ? "Saving..."
+                  : editing
+                    ? "Save Changes"
+                    : "Create Subject"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <DeleteSubjectDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Subject"
+          description={`Delete "${deleteTarget.code} — ${deleteTarget.name}"? Attendance sessions linked to this subject will also be deleted.`}
+          onConfirm={() => deleteSubjectAction({ id: deleteTarget.id })}
         />
       )}
     </div>
@@ -6841,6 +9093,95 @@ export const createBatchSchema = z.object({
 });
 </file>
 
+<file path="src/lib/validations/attendance.ts">
+import { z } from "zod";
+
+const uuidSchema = z.string().uuid("Invalid identifier");
+
+export const ATTENDANCE_STATUSES = [
+  "present",
+  "absent",
+  "late",
+  "excused",
+] as const;
+
+export const attendanceStatusSchema = z.enum(ATTENDANCE_STATUSES);
+
+export const subjectIdSchema = z.object({
+  id: uuidSchema,
+});
+
+export const subjectInputSchema = z.object({
+  program_id: uuidSchema,
+  semester: z.coerce
+    .number()
+    .int("Semester must be a whole number")
+    .min(1, "Semester must be at least 1")
+    .max(20, "Semester cannot exceed 20"),
+  code: z
+    .string()
+    .trim()
+    .min(2, "Subject code must be at least 2 characters")
+    .max(20, "Subject code must be 20 characters or less")
+    .transform((v) => v.toUpperCase()),
+  name: z
+    .string()
+    .trim()
+    .min(2, "Subject name must be at least 2 characters")
+    .max(150, "Subject name is too long"),
+  credits: z.coerce
+    .number()
+    .min(0.5, "Credits must be at least 0.5")
+    .max(20, "Credits cannot exceed 20")
+    .transform((v) => Math.round(v * 10) / 10),
+  faculty_id: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null))
+    .refine((v) => v === null || uuidSchema.safeParse(v).success, {
+      message: "Invalid faculty selection",
+    }),
+});
+
+export const updateSubjectSchema = subjectInputSchema.extend({
+  id: uuidSchema,
+});
+
+export const attendanceRecordInputSchema = z.object({
+  student_id: uuidSchema,
+  status: attendanceStatusSchema,
+  remarks: z
+    .string()
+    .trim()
+    .max(250, "Remarks must be 250 characters or less")
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+});
+
+export const saveAttendanceSessionSchema = z.object({
+  batch_id: uuidSchema,
+  subject_id: uuidSchema,
+  session_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Session date must be YYYY-MM-DD"),
+  period_number: z.coerce
+    .number()
+    .int("Period must be a whole number")
+    .min(1, "Period must be between 1 and 12")
+    .max(12, "Period must be between 1 and 12"),
+  topic: z
+    .string()
+    .trim()
+    .max(200, "Topic must be 200 characters or less")
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+  records: z
+    .array(attendanceRecordInputSchema)
+    .min(1, "At least one student record is required"),
+});
+</file>
+
 <file path="src/lib/validations/onboarding.ts">
 import { z } from "zod";
 
@@ -7944,6 +10285,391 @@ CREATE POLICY "Admins and HODs can delete faculty in their institution"
   );
 </file>
 
+<file path="supabase/migrations/005_attendance_schema.sql">
+-- 005_attendance_schema.sql
+-- Universal Multi-Tenant College ERP (UniERP) - Subjects & Batch Attendance Tracking
+
+-- ============================================================================
+-- 1. Subjects & Attendance Tables
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.subjects (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  program_id uuid NOT NULL REFERENCES public.programs(id) ON DELETE CASCADE,
+  semester integer NOT NULL CHECK (semester > 0),
+  code text NOT NULL,
+  name text NOT NULL,
+  credits numeric(3,1) NOT NULL DEFAULT 3.0 CHECK (credits > 0),
+  faculty_id uuid REFERENCES public.faculty(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT subjects_institution_program_code_key UNIQUE (institution_id, program_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS public.attendance_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  batch_id uuid NOT NULL REFERENCES public.batches(id) ON DELETE CASCADE,
+  subject_id uuid NOT NULL REFERENCES public.subjects(id) ON DELETE CASCADE,
+  session_date date NOT NULL,
+  period_number integer NOT NULL DEFAULT 1 CHECK (period_number BETWEEN 1 AND 12),
+  topic text,
+  marked_by uuid NOT NULL REFERENCES public.profiles(id) ON DELETE RESTRICT,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT attendance_sessions_unique_slot_key UNIQUE (
+    institution_id,
+    batch_id,
+    subject_id,
+    session_date,
+    period_number
+  )
+);
+
+CREATE TABLE IF NOT EXISTS public.attendance_records (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  session_id uuid NOT NULL REFERENCES public.attendance_sessions(id) ON DELETE CASCADE,
+  student_id uuid NOT NULL REFERENCES public.students(id) ON DELETE CASCADE,
+  status text NOT NULL CHECK (status IN ('present', 'absent', 'late', 'excused')),
+  remarks text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT attendance_records_session_student_key UNIQUE (session_id, student_id)
+);
+
+-- ============================================================================
+-- 2. Multi-Tenant Indexes
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_subjects_institution_program_semester
+  ON public.subjects (institution_id, program_id, semester);
+
+CREATE INDEX IF NOT EXISTS idx_attendance_sessions_institution_batch_date
+  ON public.attendance_sessions (institution_id, batch_id, session_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_attendance_records_institution_student
+  ON public.attendance_records (institution_id, student_id);
+
+-- ============================================================================
+-- 3. Atomic RPC to Save/Update an Attendance Session & Records
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.save_attendance_session(
+  p_batch_id uuid,
+  p_subject_id uuid,
+  p_session_date date,
+  p_period_number integer,
+  p_topic text,
+  p_records jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_user_id uuid;
+  v_institution_id uuid;
+  v_role public.user_role;
+  v_batch_program_id uuid;
+  v_batch_semester integer;
+  v_subject_program_id uuid;
+  v_subject_semester integer;
+  v_existing_session_id uuid;
+  v_session_id uuid;
+  v_is_update boolean := false;
+  v_record jsonb;
+  v_student_id uuid;
+  v_status text;
+  v_remarks text;
+  v_saved_count integer := 0;
+  v_topic text;
+BEGIN
+  v_user_id := auth.uid();
+  v_institution_id := public.get_user_institution_id();
+  v_role := public.get_user_role();
+
+  IF v_user_id IS NULL OR v_institution_id IS NULL THEN
+    RAISE EXCEPTION 'Authentication required';
+  END IF;
+
+  IF v_role NOT IN ('super_admin', 'principal', 'hod', 'faculty') THEN
+    RAISE EXCEPTION 'Unauthorized: role cannot mark attendance';
+  END IF;
+
+  IF p_period_number IS NULL OR p_period_number < 1 OR p_period_number > 12 THEN
+    RAISE EXCEPTION 'Period number must be between 1 and 12';
+  END IF;
+
+  IF p_records IS NULL OR jsonb_typeof(p_records) <> 'array' OR jsonb_array_length(p_records) = 0 THEN
+    RAISE EXCEPTION 'At least one student attendance record is required';
+  END IF;
+
+  SELECT program_id, semester
+  INTO v_batch_program_id, v_batch_semester
+  FROM public.batches
+  WHERE id = p_batch_id
+    AND institution_id = v_institution_id;
+
+  IF v_batch_program_id IS NULL THEN
+    RAISE EXCEPTION 'Batch not found for your institution';
+  END IF;
+
+  SELECT program_id, semester
+  INTO v_subject_program_id, v_subject_semester
+  FROM public.subjects
+  WHERE id = p_subject_id
+    AND institution_id = v_institution_id;
+
+  IF v_subject_program_id IS NULL THEN
+    RAISE EXCEPTION 'Subject not found for your institution';
+  END IF;
+
+  IF v_subject_program_id <> v_batch_program_id OR v_subject_semester <> v_batch_semester THEN
+    RAISE EXCEPTION 'Selected subject does not match the batch program and semester';
+  END IF;
+
+  v_topic := nullif(trim(coalesce(p_topic, '')), '');
+
+  SELECT id
+  INTO v_existing_session_id
+  FROM public.attendance_sessions
+  WHERE institution_id = v_institution_id
+    AND batch_id = p_batch_id
+    AND subject_id = p_subject_id
+    AND session_date = p_session_date
+    AND period_number = p_period_number;
+
+  v_is_update := v_existing_session_id IS NOT NULL;
+
+  INSERT INTO public.attendance_sessions (
+    institution_id,
+    batch_id,
+    subject_id,
+    session_date,
+    period_number,
+    topic,
+    marked_by
+  )
+  VALUES (
+    v_institution_id,
+    p_batch_id,
+    p_subject_id,
+    p_session_date,
+    p_period_number,
+    v_topic,
+    v_user_id
+  )
+  ON CONFLICT (institution_id, batch_id, subject_id, session_date, period_number)
+  DO UPDATE SET
+    topic = EXCLUDED.topic,
+    marked_by = EXCLUDED.marked_by
+  RETURNING id INTO v_session_id;
+
+  FOR v_record IN SELECT * FROM jsonb_array_elements(p_records)
+  LOOP
+    v_student_id := (v_record ->> 'student_id')::uuid;
+    v_status := v_record ->> 'status';
+    v_remarks := nullif(trim(coalesce(v_record ->> 'remarks', '')), '');
+
+    IF v_status NOT IN ('present', 'absent', 'late', 'excused') THEN
+      RAISE EXCEPTION 'Invalid attendance status: %', coalesce(v_status, 'null');
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.students
+      WHERE id = v_student_id
+        AND institution_id = v_institution_id
+        AND batch_id = p_batch_id
+    ) THEN
+      RAISE EXCEPTION 'Student % does not belong to the selected batch', v_student_id;
+    END IF;
+
+    INSERT INTO public.attendance_records (
+      institution_id,
+      session_id,
+      student_id,
+      status,
+      remarks
+    )
+    VALUES (
+      v_institution_id,
+      v_session_id,
+      v_student_id,
+      v_status,
+      v_remarks
+    )
+    ON CONFLICT (session_id, student_id)
+    DO UPDATE SET
+      status = EXCLUDED.status,
+      remarks = EXCLUDED.remarks;
+
+    v_saved_count := v_saved_count + 1;
+  END LOOP;
+
+  INSERT INTO public.audit_logs (
+    institution_id,
+    user_id,
+    action,
+    entity_type,
+    entity_id,
+    new_data
+  )
+  VALUES (
+    v_institution_id,
+    v_user_id,
+    CASE WHEN v_is_update THEN 'ATTENDANCE_SESSION_UPDATED' ELSE 'ATTENDANCE_SESSION_CREATED' END,
+    'attendance_session',
+    v_session_id,
+    jsonb_build_object(
+      'session_id', v_session_id,
+      'batch_id', p_batch_id,
+      'subject_id', p_subject_id,
+      'session_date', p_session_date,
+      'period_number', p_period_number,
+      'topic', v_topic,
+      'record_count', v_saved_count
+    )
+  );
+
+  RETURN jsonb_build_object(
+    'session_id', v_session_id,
+    'is_update', v_is_update,
+    'record_count', v_saved_count
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_attendance_session(uuid, uuid, date, integer, text, jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.save_attendance_session(uuid, uuid, date, integer, text, jsonb) TO authenticated;
+
+-- ============================================================================
+-- 4. Enable Row-Level Security (RLS)
+-- ============================================================================
+
+ALTER TABLE public.subjects ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.attendance_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.attendance_records ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================================
+-- 5. RLS Policies
+-- ============================================================================
+
+-- ---- subjects ----
+CREATE POLICY "Authenticated users can view own institution subjects"
+  ON public.subjects
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Admins and HODs can insert subjects in their institution"
+  ON public.subjects
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can update subjects in their institution"
+  ON public.subjects
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can delete subjects in their institution"
+  ON public.subjects
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+-- ---- attendance_sessions ----
+CREATE POLICY "Authenticated users can view own institution attendance sessions"
+  ON public.attendance_sessions
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Teaching staff and admins can insert attendance sessions"
+  ON public.attendance_sessions
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+
+CREATE POLICY "Teaching staff and admins can update attendance sessions"
+  ON public.attendance_sessions
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+
+CREATE POLICY "Teaching staff and admins can delete attendance sessions"
+  ON public.attendance_sessions
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+
+-- ---- attendance_records ----
+CREATE POLICY "Authenticated users can view own institution attendance records"
+  ON public.attendance_records
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Teaching staff and admins can insert attendance records"
+  ON public.attendance_records
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+
+CREATE POLICY "Teaching staff and admins can update attendance records"
+  ON public.attendance_records
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+
+CREATE POLICY "Teaching staff and admins can delete attendance records"
+  ON public.attendance_records
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
+  );
+</file>
+
 <file path=".gitignore">
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
@@ -8123,246 +10849,6 @@ export async function signOutAction() {
   }
 
   redirect("/login");
-}
-</file>
-
-<file path="src/app/dashboard/page.tsx">
-import { Suspense } from "react";
-import Link from "next/link";
-import {
-  AlertTriangle,
-  Building,
-  Calendar,
-  GraduationCap,
-  Layers,
-  UserCheck,
-  Users,
-} from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { getDashboardContext } from "@/lib/auth/session";
-import {
-  isAcademicAdminRole,
-  isPeopleAdminRole,
-  ROLE_LABELS,
-} from "@/lib/navigation";
-import { createClient } from "@/lib/supabase/server";
-
-function OverviewSkeleton() {
-  return (
-    <div className="space-y-6">
-      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {Array.from({ length: 6 }).map((_, i) => (
-          <div
-            key={i}
-            className="h-32 animate-pulse rounded-xl border border-border bg-card"
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-async function DashboardOverviewContent() {
-  const { profile, institution, activeAcademicYear } =
-    await getDashboardContext();
-  const supabase = await createClient();
-
-  const [departmentsRes, programsRes, batchesRes, studentsRes, facultyRes] =
-    await Promise.all([
-      supabase
-        .from("departments")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("programs")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("batches")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("students")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("faculty")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-    ]);
-
-  const totalDepartments = departmentsRes.count ?? 0;
-  const totalPrograms = programsRes.count ?? 0;
-  const totalBatches = batchesRes.count ?? 0;
-  const totalStudents = studentsRes.count ?? 0;
-  const totalFaculty = facultyRes.count ?? 0;
-  const canManageAcademics = isAcademicAdminRole(profile.role);
-  const canManagePeople = isPeopleAdminRole(profile.role);
-
-  const statCards = [
-    {
-      title: "Total Students",
-      value: String(totalStudents),
-      subtitle: "Enrolled student records",
-      icon: Users,
-    },
-    {
-      title: "Total Faculty",
-      value: String(totalFaculty),
-      subtitle: "Teaching staff profiles",
-      icon: UserCheck,
-    },
-    {
-      title: "Total Departments",
-      value: String(totalDepartments),
-      subtitle: "Configured academic departments",
-      icon: Building,
-    },
-    {
-      title: "Total Programs",
-      value: String(totalPrograms),
-      subtitle: "Degree & diploma offerings",
-      icon: GraduationCap,
-    },
-    {
-      title: "Total Batches",
-      value: String(totalBatches),
-      subtitle: "Active & historical sections",
-      icon: Layers,
-    },
-  ];
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Institution Overview
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Signed in as {profile.full_name} ({ROLE_LABELS[profile.role]}) ·{" "}
-            {institution.name}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap gap-2">
-          {canManagePeople && (
-            <Button asChild variant="outline" size="sm">
-              <Link href="/dashboard/people">People Directory</Link>
-            </Button>
-          )}
-          {canManageAcademics && (
-            <Button asChild size="sm">
-              <Link href="/dashboard/academics">Configure Academics</Link>
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {statCards.map((stat) => {
-          const Icon = stat.icon;
-          return (
-            <Card key={stat.title}>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">
-                  {stat.title}
-                </CardTitle>
-                <Icon className="size-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-semibold tracking-tight">
-                  {stat.value}
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {stat.subtitle}
-                </p>
-              </CardContent>
-            </Card>
-          );
-        })}
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              Active Academic Year
-            </CardTitle>
-            {activeAcademicYear ? (
-              <Calendar className="size-4 text-muted-foreground" />
-            ) : (
-              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
-            )}
-          </CardHeader>
-          <CardContent>
-            {activeAcademicYear ? (
-              <>
-                <div className="flex items-center gap-2">
-                  <span className="text-2xl font-semibold tracking-tight">
-                    {activeAcademicYear.name}
-                  </span>
-                  <Badge variant="secondary" className="text-xs">
-                    Current
-                  </Badge>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {activeAcademicYear.start_date} to{" "}
-                  {activeAcademicYear.end_date}
-                </p>
-              </>
-            ) : (
-              <>
-                <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
-                  No Active Year
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Set a current academic year in Academics.
-                </p>
-              </>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Academic Configuration</CardTitle>
-          <CardDescription>
-            Manage academic years, departments, programs, and batches for{" "}
-            {institution.name}.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-wrap items-center justify-between gap-4">
-          <div className="text-sm text-muted-foreground">
-            {canManageAcademics
-              ? "You have administrative permissions to configure academic structure and switch the active academic year."
-              : "You have read-only access to the institution's academic structure."}
-          </div>
-          <Button asChild variant="outline" size="sm">
-            <Link href="/dashboard/academics">
-              {canManageAcademics ? "Manage Academics" : "View Academics"}
-            </Link>
-          </Button>
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-export default function DashboardPage() {
-  return (
-    <Suspense fallback={<OverviewSkeleton />}>
-      <DashboardOverviewContent />
-    </Suspense>
-  );
 }
 </file>
 
@@ -8688,104 +11174,6 @@ export async function updateSession(request: NextRequest) {
 }
 </file>
 
-<file path="src/lib/navigation.ts">
-import type { UserRole } from "@/types";
-
-export type NavIconKey =
-  | "overview"
-  | "academics"
-  | "people"
-  | "attendance"
-  | "fees"
-  | "audit";
-
-export interface DashboardNavItem {
-  title: string;
-  href: string;
-  icon: NavIconKey;
-  roles: readonly UserRole[];
-  disabled?: boolean;
-  badge?: string;
-}
-
-export const ROLE_LABELS: Record<UserRole, string> = {
-  super_admin: "Super Admin",
-  principal: "Principal",
-  hod: "HOD",
-  faculty: "Faculty",
-  accountant: "Accountant",
-  student: "Student",
-};
-
-const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
-  "super_admin",
-  "principal",
-]);
-
-const PEOPLE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
-  "super_admin",
-  "principal",
-  "hod",
-]);
-
-export function isAcademicAdminRole(role: UserRole): boolean {
-  return ACADEMIC_ADMIN_ROLES.has(role);
-}
-
-export function isPeopleAdminRole(role: UserRole): boolean {
-  return PEOPLE_ADMIN_ROLES.has(role);
-}
-
-export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
-  {
-    title: "Overview",
-    href: "/dashboard",
-    icon: "overview",
-    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
-  },
-  {
-    title: "Academics",
-    href: "/dashboard/academics",
-    icon: "academics",
-    roles: ["super_admin", "principal", "hod", "faculty", "student"],
-  },
-  {
-    title: "People",
-    href: "/dashboard/people",
-    icon: "people",
-    roles: ["super_admin", "principal", "hod"],
-  },
-  {
-    title: "Attendance",
-    href: "#attendance",
-    icon: "attendance",
-    roles: ["super_admin", "principal", "hod", "faculty", "student"],
-    disabled: true,
-    badge: "Soon",
-  },
-  {
-    title: "Fees",
-    href: "#fees",
-    icon: "fees",
-    roles: ["super_admin", "principal", "accountant", "student"],
-    disabled: true,
-    badge: "Soon",
-  },
-  {
-    title: "Audit Logs",
-    href: "#audit-logs",
-    icon: "audit",
-    roles: ["super_admin", "principal"],
-    disabled: true,
-    badge: "Soon",
-  },
-];
-
-export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
-  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
-}
-</file>
-
 <file path="package.json">
 {
   "name": "unierp",
@@ -8863,6 +11251,401 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+</file>
+
+<file path="src/app/dashboard/page.tsx">
+import { Suspense } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Building,
+  Calendar,
+  ClipboardCheck,
+  GraduationCap,
+  Layers,
+  UserCheck,
+  Users,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { getDashboardContext } from "@/lib/auth/session";
+import {
+  isAcademicAdminRole,
+  isAttendanceMarkerRole,
+  isPeopleAdminRole,
+  ROLE_LABELS,
+} from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+function OverviewSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-32 animate-pulse rounded-xl border border-border bg-card"
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+async function DashboardOverviewContent() {
+  const { profile, institution, activeAcademicYear } =
+    await getDashboardContext();
+  const supabase = await createClient();
+
+  const [
+    departmentsRes,
+    programsRes,
+    batchesRes,
+    studentsRes,
+    facultyRes,
+    attendanceRecordsRes,
+  ] = await Promise.all([
+    supabase
+      .from("departments")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("programs")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("batches")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("students")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("faculty")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("attendance_records")
+      .select("status")
+      .eq("institution_id", institution.id),
+  ]);
+
+  const totalDepartments = departmentsRes.count ?? 0;
+  const totalPrograms = programsRes.count ?? 0;
+  const totalBatches = batchesRes.count ?? 0;
+  const totalStudents = studentsRes.count ?? 0;
+  const totalFaculty = facultyRes.count ?? 0;
+
+  const attendanceRows = attendanceRecordsRes.data ?? [];
+  const totalAttendanceRecords = attendanceRows.length;
+  const attendedCount = attendanceRows.filter(
+    (row) => row.status === "present" || row.status === "late"
+  ).length;
+  const averageAttendanceLabel =
+    totalAttendanceRecords > 0
+      ? `${(Math.round((attendedCount / totalAttendanceRecords) * 1000) / 10).toFixed(1)}%`
+      : "N/A";
+
+  const canManageAcademics = isAcademicAdminRole(profile.role);
+  const canManagePeople = isPeopleAdminRole(profile.role);
+  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
+
+  const statCards = [
+    {
+      title: "Total Students",
+      value: String(totalStudents),
+      subtitle: "Enrolled student records",
+      icon: Users,
+    },
+    {
+      title: "Total Faculty",
+      value: String(totalFaculty),
+      subtitle: "Teaching staff profiles",
+      icon: UserCheck,
+    },
+    {
+      title: "Average Attendance %",
+      value: averageAttendanceLabel,
+      subtitle:
+        totalAttendanceRecords > 0
+          ? `Across ${totalAttendanceRecords} marked record${totalAttendanceRecords === 1 ? "" : "s"}`
+          : "No attendance sessions marked yet",
+      icon: ClipboardCheck,
+    },
+    {
+      title: "Total Departments",
+      value: String(totalDepartments),
+      subtitle: "Configured academic departments",
+      icon: Building,
+    },
+    {
+      title: "Total Programs",
+      value: String(totalPrograms),
+      subtitle: "Degree & diploma offerings",
+      icon: GraduationCap,
+    },
+    {
+      title: "Total Batches",
+      value: String(totalBatches),
+      subtitle: "Active & historical sections",
+      icon: Layers,
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Institution Overview
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Signed in as {profile.full_name} ({ROLE_LABELS[profile.role]}) ·{" "}
+            {institution.name}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {canMarkAttendance && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/attendance">Attendance</Link>
+            </Button>
+          )}
+          {canManagePeople && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/people">People Directory</Link>
+            </Button>
+          )}
+          {canManageAcademics && (
+            <Button asChild size="sm">
+              <Link href="/dashboard/academics">Configure Academics</Link>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {statCards.map((stat) => {
+          const Icon = stat.icon;
+          return (
+            <Card key={stat.title}>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground">
+                  {stat.title}
+                </CardTitle>
+                <Icon className="size-4 text-muted-foreground" />
+              </CardHeader>
+              <CardContent>
+                <div className="text-2xl font-semibold tracking-tight">
+                  {stat.value}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {stat.subtitle}
+                </p>
+              </CardContent>
+            </Card>
+          );
+        })}
+
+        <Card className="sm:col-span-2 lg:col-span-3">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Active Academic Year
+            </CardTitle>
+            {activeAcademicYear ? (
+              <Calendar className="size-4 text-muted-foreground" />
+            ) : (
+              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            )}
+          </CardHeader>
+          <CardContent>
+            {activeAcademicYear ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl font-semibold tracking-tight">
+                    {activeAcademicYear.name}
+                  </span>
+                  <Badge variant="secondary" className="text-xs">
+                    Current
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {activeAcademicYear.start_date} to{" "}
+                  {activeAcademicYear.end_date}
+                </p>
+              </div>
+            ) : (
+              <div>
+                <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
+                  No Active Year
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Set a current academic year in Academics.
+                </p>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Academic Configuration</CardTitle>
+          <CardDescription>
+            Manage academic years, departments, programs, and batches for{" "}
+            {institution.name}.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4">
+          <div className="text-sm text-muted-foreground">
+            {canManageAcademics
+              ? "You have administrative permissions to configure academic structure and switch the active academic year."
+              : "You have read-only access to the institution's academic structure."}
+          </div>
+          <Button asChild variant="outline" size="sm">
+            <Link href="/dashboard/academics">
+              {canManageAcademics ? "Manage Academics" : "View Academics"}
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense fallback={<OverviewSkeleton />}>
+      <DashboardOverviewContent />
+    </Suspense>
+  );
+}
+</file>
+
+<file path="src/lib/navigation.ts">
+import type { UserRole } from "@/types";
+
+export type NavIconKey =
+  | "overview"
+  | "academics"
+  | "people"
+  | "attendance"
+  | "fees"
+  | "audit";
+
+export interface DashboardNavItem {
+  title: string;
+  href: string;
+  icon: NavIconKey;
+  roles: readonly UserRole[];
+  disabled?: boolean;
+  badge?: string;
+}
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: "Super Admin",
+  principal: "Principal",
+  hod: "HOD",
+  faculty: "Faculty",
+  accountant: "Accountant",
+  student: "Student",
+};
+
+const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+]);
+
+const PEOPLE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
+const SUBJECT_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
+const ATTENDANCE_MARKER_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+  "faculty",
+]);
+
+export function isAcademicAdminRole(role: UserRole): boolean {
+  return ACADEMIC_ADMIN_ROLES.has(role);
+}
+
+export function isPeopleAdminRole(role: UserRole): boolean {
+  return PEOPLE_ADMIN_ROLES.has(role);
+}
+
+export function isSubjectAdminRole(role: UserRole): boolean {
+  return SUBJECT_ADMIN_ROLES.has(role);
+}
+
+export function isAttendanceMarkerRole(role: UserRole): boolean {
+  return ATTENDANCE_MARKER_ROLES.has(role);
+}
+
+export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
+  {
+    title: "Overview",
+    href: "/dashboard",
+    icon: "overview",
+    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
+  },
+  {
+    title: "Academics",
+    href: "/dashboard/academics",
+    icon: "academics",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "People",
+    href: "/dashboard/people",
+    icon: "people",
+    roles: ["super_admin", "principal", "hod"],
+  },
+  {
+    title: "Attendance",
+    href: "/dashboard/attendance",
+    icon: "attendance",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "Fees",
+    href: "#fees",
+    icon: "fees",
+    roles: ["super_admin", "principal", "accountant", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Audit Logs",
+    href: "#audit-logs",
+    icon: "audit",
+    roles: ["super_admin", "principal"],
+    disabled: true,
+    badge: "Soon",
+  },
+];
+
+export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
+  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
+}
 </file>
 
 <file path="src/types/database.ts">
@@ -9010,6 +11793,54 @@ export type StudentWithBatch = Student & {
 
 export type FacultyWithDepartment = Faculty & {
   department: Pick<Department, "id" | "name" | "code"> | null;
+};
+
+export type AttendanceStatus = "present" | "absent" | "late" | "excused";
+
+export type Subject = {
+  id: string;
+  institution_id: string;
+  program_id: string;
+  semester: number;
+  code: string;
+  name: string;
+  credits: number;
+  faculty_id: string | null;
+  created_at: string;
+};
+
+export type AttendanceSession = {
+  id: string;
+  institution_id: string;
+  batch_id: string;
+  subject_id: string;
+  session_date: string;
+  period_number: number;
+  topic: string | null;
+  marked_by: string;
+  created_at: string;
+};
+
+export type AttendanceRecord = {
+  id: string;
+  institution_id: string;
+  session_id: string;
+  student_id: string;
+  status: AttendanceStatus;
+  remarks: string | null;
+  created_at: string;
+};
+
+export type SubjectWithRelations = Subject & {
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+  faculty: Pick<Faculty, "id" | "full_name" | "employee_code"> | null;
+};
+
+export type AttendanceSessionWithRecords = AttendanceSession & {
+  records: Pick<
+    AttendanceRecord,
+    "id" | "student_id" | "status" | "remarks"
+  >[];
 };
 
 export type Database = {
@@ -9362,6 +12193,153 @@ export type Database = {
           },
         ];
       };
+      subjects: {
+        Row: Subject;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          program_id: string;
+          semester: number;
+          code: string;
+          name: string;
+          credits?: number;
+          faculty_id?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          program_id?: string;
+          semester?: number;
+          code?: string;
+          name?: string;
+          credits?: number;
+          faculty_id?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "subjects_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "subjects_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "subjects_faculty_id_fkey";
+            columns: ["faculty_id"];
+            isOneToOne: false;
+            referencedRelation: "faculty";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      attendance_sessions: {
+        Row: AttendanceSession;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          batch_id: string;
+          subject_id: string;
+          session_date: string;
+          period_number?: number;
+          topic?: string | null;
+          marked_by: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          batch_id?: string;
+          subject_id?: string;
+          session_date?: string;
+          period_number?: number;
+          topic?: string | null;
+          marked_by?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "attendance_sessions_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_batch_id_fkey";
+            columns: ["batch_id"];
+            isOneToOne: false;
+            referencedRelation: "batches";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_subject_id_fkey";
+            columns: ["subject_id"];
+            isOneToOne: false;
+            referencedRelation: "subjects";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_marked_by_fkey";
+            columns: ["marked_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      attendance_records: {
+        Row: AttendanceRecord;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          session_id: string;
+          student_id: string;
+          status: AttendanceStatus;
+          remarks?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          session_id?: string;
+          student_id?: string;
+          status?: AttendanceStatus;
+          remarks?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "attendance_records_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_records_session_id_fkey";
+            columns: ["session_id"];
+            isOneToOne: false;
+            referencedRelation: "attendance_sessions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_records_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
@@ -9382,6 +12360,17 @@ export type Database = {
           p_phone: string;
         };
         Returns: string;
+      };
+      save_attendance_session: {
+        Args: {
+          p_batch_id: string;
+          p_subject_id: string;
+          p_session_date: string;
+          p_period_number: number;
+          p_topic: string | null;
+          p_records: Json;
+        };
+        Returns: Json;
       };
       set_current_academic_year: {
         Args: {

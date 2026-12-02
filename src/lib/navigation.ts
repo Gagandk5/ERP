@@ -50,6 +50,12 @@ const ATTENDANCE_MARKER_ROLES: ReadonlySet<UserRole> = new Set([
   "faculty",
 ]);
 
+const FEE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "accountant",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
 }
@@ -64,6 +70,10 @@ export function isSubjectAdminRole(role: UserRole): boolean {
 
 export function isAttendanceMarkerRole(role: UserRole): boolean {
   return ATTENDANCE_MARKER_ROLES.has(role);
+}
+
+export function isFeeAdminRole(role: UserRole): boolean {
+  return FEE_ADMIN_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -93,11 +103,9 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
   },
   {
     title: "Fees",
-    href: "#fees",
+    href: "/dashboard/fees",
     icon: "fees",
     roles: ["super_admin", "principal", "accountant", "student"],
-    disabled: true,
-    badge: "Soon",
   },
   {
     title: "Audit Logs",

@@ -192,6 +192,86 @@ export type AttendanceSessionWithRecords = AttendanceSession & {
   >[];
 };
 
+export type FeeInvoiceStatus =
+  | "pending"
+  | "partial"
+  | "paid"
+  | "overdue"
+  | "waived";
+
+export type FeePaymentMethod =
+  | "cash"
+  | "upi"
+  | "bank_transfer"
+  | "card"
+  | "cheque";
+
+export type FeeStructure = {
+  id: string;
+  institution_id: string;
+  academic_year_id: string;
+  program_id: string;
+  semester: number;
+  name: string;
+  amount: number;
+  due_date: string;
+  created_at: string;
+};
+
+export type FeeInvoice = {
+  id: string;
+  institution_id: string;
+  student_id: string;
+  fee_structure_id: string;
+  invoice_number: string;
+  amount_due: number;
+  discount_amount: number;
+  amount_paid: number;
+  due_date: string;
+  status: FeeInvoiceStatus;
+  created_at: string;
+};
+
+export type FeePayment = {
+  id: string;
+  institution_id: string;
+  invoice_id: string;
+  student_id: string;
+  receipt_number: string;
+  amount: number;
+  payment_date: string;
+  payment_method: FeePaymentMethod;
+  reference_number: string | null;
+  remarks: string | null;
+  recorded_by: string;
+  created_at: string;
+};
+
+export type FeeStructureWithRelations = FeeStructure & {
+  academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+};
+
+export type FeeInvoiceWithRelations = FeeInvoice & {
+  student: {
+    id: string;
+    roll_number: string;
+    full_name: string;
+    batch_id: string | null;
+    batch: Pick<Batch, "id" | "name"> | null;
+  } | null;
+  fee_structure: Pick<FeeStructure, "id" | "name" | "semester"> | null;
+};
+
+export type FeePaymentWithRelations = FeePayment & {
+  student: Pick<Student, "id" | "roll_number" | "full_name"> | null;
+  invoice: {
+    id: string;
+    invoice_number: string;
+    fee_structure: Pick<FeeStructure, "id" | "name"> | null;
+  } | null;
+};
+
 export type Database = {
   public: {
     Tables: {
@@ -689,9 +769,177 @@ export type Database = {
           },
         ];
       };
+      fee_structures: {
+        Row: FeeStructure;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          academic_year_id: string;
+          program_id: string;
+          semester: number;
+          name: string;
+          amount: number;
+          due_date: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          academic_year_id?: string;
+          program_id?: string;
+          semester?: number;
+          name?: string;
+          amount?: number;
+          due_date?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_structures_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_structures_academic_year_id_fkey";
+            columns: ["academic_year_id"];
+            isOneToOne: false;
+            referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_structures_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      fee_invoices: {
+        Row: FeeInvoice;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          student_id: string;
+          fee_structure_id: string;
+          invoice_number: string;
+          amount_due: number;
+          discount_amount?: number;
+          amount_paid?: number;
+          due_date: string;
+          status?: FeeInvoiceStatus;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          student_id?: string;
+          fee_structure_id?: string;
+          invoice_number?: string;
+          amount_due?: number;
+          discount_amount?: number;
+          amount_paid?: number;
+          due_date?: string;
+          status?: FeeInvoiceStatus;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_invoices_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_invoices_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_invoices_fee_structure_id_fkey";
+            columns: ["fee_structure_id"];
+            isOneToOne: false;
+            referencedRelation: "fee_structures";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      fee_payments: {
+        Row: FeePayment;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          invoice_id: string;
+          student_id: string;
+          receipt_number: string;
+          amount: number;
+          payment_date?: string;
+          payment_method: FeePaymentMethod;
+          reference_number?: string | null;
+          remarks?: string | null;
+          recorded_by: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          invoice_id?: string;
+          student_id?: string;
+          receipt_number?: string;
+          amount?: number;
+          payment_date?: string;
+          payment_method?: FeePaymentMethod;
+          reference_number?: string | null;
+          remarks?: string | null;
+          recorded_by?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "fee_payments_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_invoice_id_fkey";
+            columns: ["invoice_id"];
+            isOneToOne: false;
+            referencedRelation: "fee_invoices";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "fee_payments_recorded_by_fkey";
+            columns: ["recorded_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
+      generate_batch_invoices: {
+        Args: {
+          p_batch_id: string;
+          p_fee_structure_id: string;
+        };
+        Returns: Json;
+      };
       get_user_institution_id: {
         Args: Record<PropertyKey, never>;
         Returns: string | null;
@@ -709,6 +957,17 @@ export type Database = {
           p_phone: string;
         };
         Returns: string;
+      };
+      record_fee_payment: {
+        Args: {
+          p_invoice_id: string;
+          p_amount: number;
+          p_payment_date: string;
+          p_payment_method: string;
+          p_reference_number: string | null;
+          p_remarks: string | null;
+        };
+        Returns: Json;
       };
       save_attendance_session: {
         Args: {

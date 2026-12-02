@@ -5,6 +5,7 @@ import {
   Building,
   Calendar,
   ClipboardCheck,
+  CreditCard,
   GraduationCap,
   Layers,
   UserCheck,
@@ -20,9 +21,11 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { getDashboardContext } from "@/lib/auth/session";
+import { formatCurrency, roundCurrency } from "@/lib/format";
 import {
   isAcademicAdminRole,
   isAttendanceMarkerRole,
+  isFeeAdminRole,
   isPeopleAdminRole,
   ROLE_LABELS,
 } from "@/lib/navigation";
@@ -49,6 +52,11 @@ async function DashboardOverviewContent() {
     await getDashboardContext();
   const supabase = await createClient();
 
+  const canManageAcademics = isAcademicAdminRole(profile.role);
+  const canManagePeople = isPeopleAdminRole(profile.role);
+  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
+  const canViewFeesSummary = isFeeAdminRole(profile.role);
+
   const [
     departmentsRes,
     programsRes,
@@ -56,6 +64,7 @@ async function DashboardOverviewContent() {
     studentsRes,
     facultyRes,
     attendanceRecordsRes,
+    feeInvoicesRes,
   ] = await Promise.all([
     supabase
       .from("departments")
@@ -81,6 +90,12 @@ async function DashboardOverviewContent() {
       .from("attendance_records")
       .select("status")
       .eq("institution_id", institution.id),
+    canViewFeesSummary
+      ? supabase
+          .from("fee_invoices")
+          .select("amount_due, discount_amount, amount_paid, status")
+          .eq("institution_id", institution.id)
+      : Promise.resolve({ data: null }),
   ]);
 
   const totalDepartments = departmentsRes.count ?? 0;
@@ -99,9 +114,23 @@ async function DashboardOverviewContent() {
       ? `${(Math.round((attendedCount / totalAttendanceRecords) * 1000) / 10).toFixed(1)}%`
       : "N/A";
 
-  const canManageAcademics = isAcademicAdminRole(profile.role);
-  const canManagePeople = isPeopleAdminRole(profile.role);
-  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
+  const feeRows = feeInvoicesRes.data ?? [];
+  let totalCollected = 0;
+  let pendingBalance = 0;
+  for (const inv of feeRows) {
+    totalCollected += Number(inv.amount_paid) || 0;
+    if (inv.status !== "waived") {
+      const remaining = Math.max(
+        (Number(inv.amount_due) || 0) -
+          (Number(inv.discount_amount) || 0) -
+          (Number(inv.amount_paid) || 0),
+        0
+      );
+      pendingBalance += remaining;
+    }
+  }
+  totalCollected = roundCurrency(totalCollected);
+  pendingBalance = roundCurrency(pendingBalance);
 
   const statCards = [
     {
@@ -159,6 +188,11 @@ async function DashboardOverviewContent() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          {canViewFeesSummary && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/fees">Fees &amp; Billing</Link>
+            </Button>
+          )}
           {canMarkAttendance && (
             <Button asChild variant="outline" size="sm">
               <Link href="/dashboard/attendance">Attendance</Link>
@@ -199,6 +233,45 @@ async function DashboardOverviewContent() {
             </Card>
           );
         })}
+
+        {canViewFeesSummary && (
+          <Card className="sm:col-span-2 lg:col-span-3">
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <div>
+                <CardTitle className="text-sm font-medium text-muted-foreground">
+                  Fee Collection
+                </CardTitle>
+                <CardDescription>
+                  Institution-wide billing and collection summary
+                </CardDescription>
+              </div>
+              <CreditCard className="size-4 text-muted-foreground" />
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap gap-8">
+                <div>
+                  <p className="text-xs text-muted-foreground">
+                    Total Collected
+                  </p>
+                  <p className="text-2xl font-semibold tracking-tight text-emerald-700 dark:text-emerald-400">
+                    {formatCurrency(totalCollected)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs text-muted-foreground">
+                    Pending Balance
+                  </p>
+                  <p className="text-2xl font-semibold tracking-tight">
+                    {formatCurrency(pendingBalance)}
+                  </p>
+                </div>
+              </div>
+              <Button asChild variant="outline" size="sm">
+                <Link href="/dashboard/fees">Open Fee Desk</Link>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
 
         <Card className="sm:col-span-2 lg:col-span-3">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">

@@ -144,6 +144,54 @@ export type FacultyWithDepartment = Faculty & {
   department: Pick<Department, "id" | "name" | "code"> | null;
 };
 
+export type AttendanceStatus = "present" | "absent" | "late" | "excused";
+
+export type Subject = {
+  id: string;
+  institution_id: string;
+  program_id: string;
+  semester: number;
+  code: string;
+  name: string;
+  credits: number;
+  faculty_id: string | null;
+  created_at: string;
+};
+
+export type AttendanceSession = {
+  id: string;
+  institution_id: string;
+  batch_id: string;
+  subject_id: string;
+  session_date: string;
+  period_number: number;
+  topic: string | null;
+  marked_by: string;
+  created_at: string;
+};
+
+export type AttendanceRecord = {
+  id: string;
+  institution_id: string;
+  session_id: string;
+  student_id: string;
+  status: AttendanceStatus;
+  remarks: string | null;
+  created_at: string;
+};
+
+export type SubjectWithRelations = Subject & {
+  program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
+  faculty: Pick<Faculty, "id" | "full_name" | "employee_code"> | null;
+};
+
+export type AttendanceSessionWithRecords = AttendanceSession & {
+  records: Pick<
+    AttendanceRecord,
+    "id" | "student_id" | "status" | "remarks"
+  >[];
+};
+
 export type Database = {
   public: {
     Tables: {
@@ -494,6 +542,153 @@ export type Database = {
           },
         ];
       };
+      subjects: {
+        Row: Subject;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          program_id: string;
+          semester: number;
+          code: string;
+          name: string;
+          credits?: number;
+          faculty_id?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          program_id?: string;
+          semester?: number;
+          code?: string;
+          name?: string;
+          credits?: number;
+          faculty_id?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "subjects_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "subjects_program_id_fkey";
+            columns: ["program_id"];
+            isOneToOne: false;
+            referencedRelation: "programs";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "subjects_faculty_id_fkey";
+            columns: ["faculty_id"];
+            isOneToOne: false;
+            referencedRelation: "faculty";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      attendance_sessions: {
+        Row: AttendanceSession;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          batch_id: string;
+          subject_id: string;
+          session_date: string;
+          period_number?: number;
+          topic?: string | null;
+          marked_by: string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          batch_id?: string;
+          subject_id?: string;
+          session_date?: string;
+          period_number?: number;
+          topic?: string | null;
+          marked_by?: string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "attendance_sessions_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_batch_id_fkey";
+            columns: ["batch_id"];
+            isOneToOne: false;
+            referencedRelation: "batches";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_subject_id_fkey";
+            columns: ["subject_id"];
+            isOneToOne: false;
+            referencedRelation: "subjects";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_sessions_marked_by_fkey";
+            columns: ["marked_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      attendance_records: {
+        Row: AttendanceRecord;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          session_id: string;
+          student_id: string;
+          status: AttendanceStatus;
+          remarks?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          session_id?: string;
+          student_id?: string;
+          status?: AttendanceStatus;
+          remarks?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "attendance_records_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_records_session_id_fkey";
+            columns: ["session_id"];
+            isOneToOne: false;
+            referencedRelation: "attendance_sessions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "attendance_records_student_id_fkey";
+            columns: ["student_id"];
+            isOneToOne: false;
+            referencedRelation: "students";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
@@ -514,6 +709,17 @@ export type Database = {
           p_phone: string;
         };
         Returns: string;
+      };
+      save_attendance_session: {
+        Args: {
+          p_batch_id: string;
+          p_subject_id: string;
+          p_session_date: string;
+          p_period_number: number;
+          p_topic: string | null;
+          p_records: Json;
+        };
+        Returns: Json;
       };
       set_current_academic_year: {
         Args: {

@@ -37,12 +37,33 @@ const PEOPLE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
   "hod",
 ]);
 
+const SUBJECT_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
+const ATTENDANCE_MARKER_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+  "faculty",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
 }
 
 export function isPeopleAdminRole(role: UserRole): boolean {
   return PEOPLE_ADMIN_ROLES.has(role);
+}
+
+export function isSubjectAdminRole(role: UserRole): boolean {
+  return SUBJECT_ADMIN_ROLES.has(role);
+}
+
+export function isAttendanceMarkerRole(role: UserRole): boolean {
+  return ATTENDANCE_MARKER_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -66,11 +87,9 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
   },
   {
     title: "Attendance",
-    href: "#attendance",
+    href: "/dashboard/attendance",
     icon: "attendance",
     roles: ["super_admin", "principal", "hod", "faculty", "student"],
-    disabled: true,
-    badge: "Soon",
   },
   {
     title: "Fees",

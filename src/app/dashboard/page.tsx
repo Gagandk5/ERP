@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Building,
   Calendar,
+  ClipboardCheck,
   GraduationCap,
   Layers,
   UserCheck,
@@ -21,6 +22,7 @@ import {
 import { getDashboardContext } from "@/lib/auth/session";
 import {
   isAcademicAdminRole,
+  isAttendanceMarkerRole,
   isPeopleAdminRole,
   ROLE_LABELS,
 } from "@/lib/navigation";
@@ -47,37 +49,59 @@ async function DashboardOverviewContent() {
     await getDashboardContext();
   const supabase = await createClient();
 
-  const [departmentsRes, programsRes, batchesRes, studentsRes, facultyRes] =
-    await Promise.all([
-      supabase
-        .from("departments")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("programs")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("batches")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("students")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-      supabase
-        .from("faculty")
-        .select("id", { count: "exact", head: true })
-        .eq("institution_id", institution.id),
-    ]);
+  const [
+    departmentsRes,
+    programsRes,
+    batchesRes,
+    studentsRes,
+    facultyRes,
+    attendanceRecordsRes,
+  ] = await Promise.all([
+    supabase
+      .from("departments")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("programs")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("batches")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("students")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("faculty")
+      .select("id", { count: "exact", head: true })
+      .eq("institution_id", institution.id),
+    supabase
+      .from("attendance_records")
+      .select("status")
+      .eq("institution_id", institution.id),
+  ]);
 
   const totalDepartments = departmentsRes.count ?? 0;
   const totalPrograms = programsRes.count ?? 0;
   const totalBatches = batchesRes.count ?? 0;
   const totalStudents = studentsRes.count ?? 0;
   const totalFaculty = facultyRes.count ?? 0;
+
+  const attendanceRows = attendanceRecordsRes.data ?? [];
+  const totalAttendanceRecords = attendanceRows.length;
+  const attendedCount = attendanceRows.filter(
+    (row) => row.status === "present" || row.status === "late"
+  ).length;
+  const averageAttendanceLabel =
+    totalAttendanceRecords > 0
+      ? `${(Math.round((attendedCount / totalAttendanceRecords) * 1000) / 10).toFixed(1)}%`
+      : "N/A";
+
   const canManageAcademics = isAcademicAdminRole(profile.role);
   const canManagePeople = isPeopleAdminRole(profile.role);
+  const canMarkAttendance = isAttendanceMarkerRole(profile.role);
 
   const statCards = [
     {
@@ -91,6 +115,15 @@ async function DashboardOverviewContent() {
       value: String(totalFaculty),
       subtitle: "Teaching staff profiles",
       icon: UserCheck,
+    },
+    {
+      title: "Average Attendance %",
+      value: averageAttendanceLabel,
+      subtitle:
+        totalAttendanceRecords > 0
+          ? `Across ${totalAttendanceRecords} marked record${totalAttendanceRecords === 1 ? "" : "s"}`
+          : "No attendance sessions marked yet",
+      icon: ClipboardCheck,
     },
     {
       title: "Total Departments",
@@ -126,6 +159,11 @@ async function DashboardOverviewContent() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          {canMarkAttendance && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/attendance">Attendance</Link>
+            </Button>
+          )}
           {canManagePeople && (
             <Button asChild variant="outline" size="sm">
               <Link href="/dashboard/people">People Directory</Link>
@@ -162,7 +200,7 @@ async function DashboardOverviewContent() {
           );
         })}
 
-        <Card>
+        <Card className="sm:col-span-2 lg:col-span-3">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">
               Active Academic Year
@@ -175,7 +213,7 @@ async function DashboardOverviewContent() {
           </CardHeader>
           <CardContent>
             {activeAcademicYear ? (
-              <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="text-2xl font-semibold tracking-tight">
                     {activeAcademicYear.name}
@@ -184,20 +222,20 @@ async function DashboardOverviewContent() {
                     Current
                   </Badge>
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">
+                <p className="text-xs text-muted-foreground">
                   {activeAcademicYear.start_date} to{" "}
                   {activeAcademicYear.end_date}
                 </p>
-              </>
+              </div>
             ) : (
-              <>
+              <div>
                 <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
                   No Active Year
                 </div>
                 <p className="mt-1 text-xs text-muted-foreground">
                   Set a current academic year in Academics.
                 </p>
-              </>
+              </div>
             )}
           </CardContent>
         </Card>

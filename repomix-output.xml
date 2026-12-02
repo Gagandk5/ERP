@@ -58,6 +58,9 @@ src/
       academics/
         actions.ts
         page.tsx
+      people/
+        actions.ts
+        page.tsx
       actions.ts
       layout.tsx
       page.tsx
@@ -81,6 +84,12 @@ src/
       sidebar-nav.tsx
     onboarding/
       onboarding-form.tsx
+    people/
+      delete-person-dialog.tsx
+      faculty-tab.tsx
+      import-students-dialog.tsx
+      people-tabs.tsx
+      students-tab.tsx
     ui/
       badge.tsx
       button.tsx
@@ -104,6 +113,8 @@ src/
     validations/
       academics.ts
       onboarding.ts
+      people.ts
+    csv.ts
     navigation.ts
     utils.ts
   types/
@@ -115,6 +126,7 @@ supabase/
     001_initial_schema.sql
     002_onboarding_rpc.sql
     003_academics_schema.sql
+    004_people_schema.sql
 .env.local.example
 .gitignore
 AGENTS.md
@@ -1365,6 +1377,737 @@ export default function AcademicsPage() {
 }
 </file>
 
+<file path="src/app/dashboard/people/actions.ts">
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { isPeopleAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import {
+  bulkImportStudentsSchema,
+  facultyInputSchema,
+  personIdSchema,
+  studentInputSchema,
+  updateFacultySchema,
+  updateStudentSchema,
+} from "@/lib/validations/people";
+import type { Json, Profile, StudentStatus } from "@/types";
+
+export interface PeopleActionResult<T = undefined> {
+  ok: boolean;
+  message: string;
+  data?: T;
+}
+
+type SupabaseServerClient = Awaited<ReturnType<typeof createClient>>;
+
+interface PeopleAdminContext {
+  supabase: SupabaseServerClient;
+  profile: Profile;
+}
+
+async function requirePeopleAdmin(): Promise<
+  { ok: true; ctx: PeopleAdminContext } | { ok: false; message: string }
+> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { ok: false, message: "Authentication required." };
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("id", user.id)
+    .single();
+
+  if (!profile || !profile.is_active) {
+    return { ok: false, message: "Active profile not found." };
+  }
+
+  if (!isPeopleAdminRole(profile.role)) {
+    return {
+      ok: false,
+      message:
+        "Only Super Admins, Principals, and HODs can manage students and faculty.",
+    };
+  }
+
+  return { ok: true, ctx: { supabase, profile } };
+}
+
+async function recordAuditLog(
+  ctx: PeopleAdminContext,
+  params: {
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    old_data?: Json | null;
+    new_data?: Json | null;
+  }
+) {
+  await ctx.supabase.from("audit_logs").insert({
+    institution_id: ctx.profile.institution_id,
+    user_id: ctx.profile.id,
+    action: params.action,
+    entity_type: params.entity_type,
+    entity_id: params.entity_id,
+    old_data: params.old_data ?? null,
+    new_data: params.new_data ?? null,
+  });
+}
+
+function mapPgError(
+  error: { code?: string; message?: string },
+  duplicateMessage: string
+): string {
+  if (error.code === "23505") {
+    return duplicateMessage;
+  }
+  if (error.code === "23503") {
+    return "Referenced batch or department does not exist.";
+  }
+  return error.message || "Operation failed. Please try again.";
+}
+
+function revalidatePeoplePaths() {
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/people");
+}
+
+// ============================================================================
+// Students
+// ============================================================================
+
+export async function createStudentAction(input: {
+  roll_number: string;
+  full_name: string;
+  batch_id?: string;
+  email?: string;
+  phone?: string;
+  guardian_name?: string;
+  guardian_phone?: string;
+  admission_date?: string;
+  status: StudentStatus;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = studentInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid student details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  if (parsed.data.batch_id) {
+    const { data: batch } = await supabase
+      .from("batches")
+      .select("id")
+      .eq("id", parsed.data.batch_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!batch) {
+      return { ok: false, message: "Selected batch not found." };
+    }
+  }
+
+  const { data: inserted, error } = await supabase
+    .from("students")
+    .insert({
+      institution_id: profile.institution_id,
+      roll_number: parsed.data.roll_number,
+      full_name: parsed.data.full_name,
+      batch_id: parsed.data.batch_id,
+      email: parsed.data.email,
+      phone: parsed.data.phone,
+      guardian_name: parsed.data.guardian_name,
+      guardian_phone: parsed.data.guardian_phone,
+      admission_date: parsed.data.admission_date,
+      status: parsed.data.status,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A student with this roll number already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "student",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Student "${inserted.full_name}" added.` };
+}
+
+export async function updateStudentAction(input: {
+  id: string;
+  roll_number: string;
+  full_name: string;
+  batch_id?: string;
+  email?: string;
+  phone?: string;
+  guardian_name?: string;
+  guardian_phone?: string;
+  admission_date?: string;
+  status: StudentStatus;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = updateStudentSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid student details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("students")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Student record not found." };
+  }
+
+  if (parsed.data.batch_id) {
+    const { data: batch } = await supabase
+      .from("batches")
+      .select("id")
+      .eq("id", parsed.data.batch_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!batch) {
+      return { ok: false, message: "Selected batch not found." };
+    }
+  }
+
+  const { data: updated, error } = await supabase
+    .from("students")
+    .update({
+      roll_number: parsed.data.roll_number,
+      full_name: parsed.data.full_name,
+      batch_id: parsed.data.batch_id,
+      email: parsed.data.email,
+      phone: parsed.data.phone,
+      guardian_name: parsed.data.guardian_name,
+      guardian_phone: parsed.data.guardian_phone,
+      admission_date: parsed.data.admission_date,
+      status: parsed.data.status,
+    })
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id)
+    .select("*")
+    .single();
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A student with this roll number already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "update",
+    entity_type: "student",
+    entity_id: updated.id,
+    old_data: existing as unknown as Json,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Student "${updated.full_name}" updated.` };
+}
+
+export async function deleteStudentAction(input: {
+  id: string;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = personIdSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid student ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("students")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Student record not found." };
+  }
+
+  const { error } = await supabase
+    .from("students")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete student record."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "student",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Student "${existing.full_name}" deleted.` };
+}
+
+export async function bulkImportStudentsAction(input: {
+  batch_id: string | null;
+  rows: Array<{
+    roll_number: string;
+    full_name: string;
+    email?: string;
+    phone?: string;
+    guardian_name?: string;
+    guardian_phone?: string;
+    admission_date?: string;
+  }>;
+}): Promise<PeopleActionResult<{ inserted: number; skipped: number }>> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = bulkImportStudentsSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message:
+        parsed.error.issues[0]?.message ?? "Invalid CSV import payload.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { batch_id, rows } = parsed.data;
+
+  if (batch_id) {
+    const { data: batch } = await supabase
+      .from("batches")
+      .select("id")
+      .eq("id", batch_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!batch) {
+      return { ok: false, message: "Selected target batch not found." };
+    }
+  }
+
+  const { data: existingRows, error: existingError } = await supabase
+    .from("students")
+    .select("roll_number")
+    .eq("institution_id", profile.institution_id);
+
+  if (existingError) {
+    return {
+      ok: false,
+      message: "Failed to check existing student roll numbers.",
+    };
+  }
+
+  const seenRollNumbers = new Set(
+    (existingRows ?? []).map((r) => r.roll_number.trim())
+  );
+
+  const toInsert = [];
+  let skipped = 0;
+
+  for (const row of rows) {
+    const roll = row.roll_number.trim();
+    if (seenRollNumbers.has(roll)) {
+      skipped += 1;
+      continue;
+    }
+    seenRollNumbers.add(roll);
+    toInsert.push({
+      institution_id: profile.institution_id,
+      batch_id,
+      roll_number: roll,
+      full_name: row.full_name,
+      email: row.email,
+      phone: row.phone,
+      guardian_name: row.guardian_name,
+      guardian_phone: row.guardian_phone,
+      admission_date: row.admission_date,
+      status: "active" as const,
+    });
+  }
+
+  let inserted = 0;
+  if (toInsert.length > 0) {
+    const { data: insertedRows, error: insertError } = await supabase
+      .from("students")
+      .insert(toInsert)
+      .select("id");
+
+    if (insertError) {
+      return {
+        ok: false,
+        message: mapPgError(
+          insertError,
+          "Duplicate roll numbers prevented import."
+        ),
+      };
+    }
+
+    inserted = insertedRows?.length ?? toInsert.length;
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "BULK_IMPORT",
+    entity_type: "student",
+    entity_id: null,
+    new_data: {
+      batch_id,
+      total_submitted: rows.length,
+      inserted,
+      skipped,
+    },
+  });
+
+  revalidatePeoplePaths();
+  return {
+    ok: true,
+    message: `Imported ${inserted} student(s); skipped ${skipped} duplicate(s).`,
+    data: { inserted, skipped },
+  };
+}
+
+// ============================================================================
+// Faculty
+// ============================================================================
+
+export async function createFacultyAction(input: {
+  employee_code: string;
+  full_name: string;
+  email: string;
+  phone?: string;
+  department_id?: string;
+  designation: string;
+  joining_date?: string;
+  is_active: boolean;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = facultyInputSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid faculty details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  if (parsed.data.department_id) {
+    const { data: dept } = await supabase
+      .from("departments")
+      .select("id")
+      .eq("id", parsed.data.department_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!dept) {
+      return { ok: false, message: "Selected department not found." };
+    }
+  }
+
+  const { data: inserted, error } = await supabase
+    .from("faculty")
+    .insert({
+      institution_id: profile.institution_id,
+      employee_code: parsed.data.employee_code,
+      full_name: parsed.data.full_name,
+      email: parsed.data.email,
+      phone: parsed.data.phone,
+      department_id: parsed.data.department_id,
+      designation: parsed.data.designation,
+      joining_date: parsed.data.joining_date,
+      is_active: parsed.data.is_active,
+    })
+    .select("*")
+    .single();
+
+  if (error || !inserted) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A faculty member with this employee code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "create",
+    entity_type: "faculty",
+    entity_id: inserted.id,
+    new_data: inserted as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Faculty "${inserted.full_name}" added.` };
+}
+
+export async function updateFacultyAction(input: {
+  id: string;
+  employee_code: string;
+  full_name: string;
+  email: string;
+  phone?: string;
+  department_id?: string;
+  designation: string;
+  joining_date?: string;
+  is_active: boolean;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = updateFacultySchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid faculty details.",
+    };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("faculty")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Faculty record not found." };
+  }
+
+  if (parsed.data.department_id) {
+    const { data: dept } = await supabase
+      .from("departments")
+      .select("id")
+      .eq("id", parsed.data.department_id)
+      .eq("institution_id", profile.institution_id)
+      .maybeSingle();
+
+    if (!dept) {
+      return { ok: false, message: "Selected department not found." };
+    }
+  }
+
+  const { data: updated, error } = await supabase
+    .from("faculty")
+    .update({
+      employee_code: parsed.data.employee_code,
+      full_name: parsed.data.full_name,
+      email: parsed.data.email,
+      phone: parsed.data.phone,
+      department_id: parsed.data.department_id,
+      designation: parsed.data.designation,
+      joining_date: parsed.data.joining_date,
+      is_active: parsed.data.is_active,
+    })
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id)
+    .select("*")
+    .single();
+
+  if (error || !updated) {
+    return {
+      ok: false,
+      message: mapPgError(
+        error ?? {},
+        "A faculty member with this employee code already exists."
+      ),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "update",
+    entity_type: "faculty",
+    entity_id: updated.id,
+    old_data: existing as unknown as Json,
+    new_data: updated as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Faculty "${updated.full_name}" updated.` };
+}
+
+export async function deleteFacultyAction(input: {
+  id: string;
+}): Promise<PeopleActionResult> {
+  const auth = await requirePeopleAdmin();
+  if (!auth.ok) return { ok: false, message: auth.message };
+
+  const parsed = personIdSchema.safeParse(input);
+  if (!parsed.success) {
+    return { ok: false, message: "Invalid faculty ID." };
+  }
+
+  const { supabase, profile } = auth.ctx;
+  const { data: existing } = await supabase
+    .from("faculty")
+    .select("*")
+    .eq("id", parsed.data.id)
+    .eq("institution_id", profile.institution_id)
+    .single();
+
+  if (!existing) {
+    return { ok: false, message: "Faculty record not found." };
+  }
+
+  const { error } = await supabase
+    .from("faculty")
+    .delete()
+    .eq("id", existing.id)
+    .eq("institution_id", profile.institution_id);
+
+  if (error) {
+    return {
+      ok: false,
+      message: mapPgError(error, "Unable to delete faculty record."),
+    };
+  }
+
+  await recordAuditLog(auth.ctx, {
+    action: "delete",
+    entity_type: "faculty",
+    entity_id: existing.id,
+    old_data: existing as unknown as Json,
+  });
+
+  revalidatePeoplePaths();
+  return { ok: true, message: `Faculty "${existing.full_name}" deleted.` };
+}
+</file>
+
+<file path="src/app/dashboard/people/page.tsx">
+import { Suspense } from "react";
+import { redirect } from "next/navigation";
+import { PeopleTabs } from "@/components/people/people-tabs";
+import { getDashboardContext } from "@/lib/auth/session";
+import { isPeopleAdminRole } from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+import type { FacultyWithDepartment, StudentWithBatch } from "@/types";
+
+function PeopleSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
+      <div className="h-10 w-64 animate-pulse rounded-md bg-muted" />
+      <div className="h-64 animate-pulse rounded-lg border border-border bg-card" />
+    </div>
+  );
+}
+
+async function PeopleContent() {
+  const { profile, institution } = await getDashboardContext();
+
+  if (!isPeopleAdminRole(profile.role)) {
+    redirect("/dashboard");
+  }
+
+  const supabase = await createClient();
+
+  const [studentsRes, facultyRes, batchesRes, departmentsRes] =
+    await Promise.all([
+      supabase
+        .from("students")
+        .select("*, batch:batches(id, name)")
+        .eq("institution_id", institution.id)
+        .order("roll_number", { ascending: true }),
+      supabase
+        .from("faculty")
+        .select("*, department:departments(id, name, code)")
+        .eq("institution_id", institution.id)
+        .order("employee_code", { ascending: true }),
+      supabase
+        .from("batches")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .order("name", { ascending: true }),
+      supabase
+        .from("departments")
+        .select("*")
+        .eq("institution_id", institution.id)
+        .order("name", { ascending: true }),
+    ]);
+
+  const students = (studentsRes.data ?? []) as StudentWithBatch[];
+  const faculty = (facultyRes.data ?? []) as FacultyWithDepartment[];
+  const batches = batchesRes.data ?? [];
+  const departments = departmentsRes.data ?? [];
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          People Directory
+        </h1>
+        <p className="text-sm text-muted-foreground">
+          Manage student and faculty records for {institution.name}.
+        </p>
+      </div>
+
+      <PeopleTabs
+        students={students}
+        faculty={faculty}
+        batches={batches}
+        departments={departments}
+      />
+    </div>
+  );
+}
+
+export default function PeoplePage() {
+  return (
+    <Suspense fallback={<PeopleSkeleton />}>
+      <PeopleContent />
+    </Suspense>
+  );
+}
+</file>
+
 <file path="src/app/dashboard/layout.tsx">
 import { Suspense } from "react";
 import { DashboardShell } from "@/components/dashboard/dashboard-shell";
@@ -1408,208 +2151,6 @@ export default function DashboardLayout({
   return (
     <Suspense fallback={<DashboardShellSkeleton />}>
       <AuthenticatedDashboardLayout>{children}</AuthenticatedDashboardLayout>
-    </Suspense>
-  );
-}
-</file>
-
-<file path="src/app/dashboard/page.tsx">
-import { Suspense } from "react";
-import Link from "next/link";
-import {
-  AlertTriangle,
-  Building,
-  Calendar,
-  GraduationCap,
-  Layers,
-} from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { getDashboardContext } from "@/lib/auth/session";
-import { isAcademicAdminRole, ROLE_LABELS } from "@/lib/navigation";
-import { createClient } from "@/lib/supabase/server";
-
-function OverviewSkeleton() {
-  return (
-    <div className="space-y-6">
-      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <div
-            key={i}
-            className="h-32 animate-pulse rounded-xl border border-border bg-card"
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-async function DashboardOverviewContent() {
-  const { profile, institution, activeAcademicYear } =
-    await getDashboardContext();
-  const supabase = await createClient();
-
-  const [departmentsRes, programsRes, batchesRes] = await Promise.all([
-    supabase
-      .from("departments")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-    supabase
-      .from("programs")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-    supabase
-      .from("batches")
-      .select("id", { count: "exact", head: true })
-      .eq("institution_id", institution.id),
-  ]);
-
-  const totalDepartments = departmentsRes.count ?? 0;
-  const totalPrograms = programsRes.count ?? 0;
-  const totalBatches = batchesRes.count ?? 0;
-  const canManageAcademics = isAcademicAdminRole(profile.role);
-
-  const statCards = [
-    {
-      title: "Total Departments",
-      value: String(totalDepartments),
-      subtitle: "Configured academic departments",
-      icon: Building,
-    },
-    {
-      title: "Total Programs",
-      value: String(totalPrograms),
-      subtitle: "Degree & diploma offerings",
-      icon: GraduationCap,
-    },
-    {
-      title: "Total Batches",
-      value: String(totalBatches),
-      subtitle: "Active & historical sections",
-      icon: Layers,
-    },
-  ];
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            Institution Overview
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Signed in as {profile.full_name} ({ROLE_LABELS[profile.role]}) ·{" "}
-            {institution.name}
-          </p>
-        </div>
-
-        {canManageAcademics && (
-          <Button asChild size="sm">
-            <Link href="/dashboard/academics">Configure Academics</Link>
-          </Button>
-        )}
-      </div>
-
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {statCards.map((stat) => {
-          const Icon = stat.icon;
-          return (
-            <Card key={stat.title}>
-              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium text-muted-foreground">
-                  {stat.title}
-                </CardTitle>
-                <Icon className="size-4 text-muted-foreground" />
-              </CardHeader>
-              <CardContent>
-                <div className="text-2xl font-semibold tracking-tight">
-                  {stat.value}
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {stat.subtitle}
-                </p>
-              </CardContent>
-            </Card>
-          );
-        })}
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">
-              Active Academic Year
-            </CardTitle>
-            {activeAcademicYear ? (
-              <Calendar className="size-4 text-muted-foreground" />
-            ) : (
-              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
-            )}
-          </CardHeader>
-          <CardContent>
-            {activeAcademicYear ? (
-              <>
-                <div className="flex items-center gap-2">
-                  <span className="text-2xl font-semibold tracking-tight">
-                    {activeAcademicYear.name}
-                  </span>
-                  <Badge variant="secondary" className="text-xs">
-                    Current
-                  </Badge>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {activeAcademicYear.start_date} to {activeAcademicYear.end_date}
-                </p>
-              </>
-            ) : (
-              <>
-                <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
-                  No Active Year
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Set a current academic year in Academics.
-                </p>
-              </>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Academic Configuration</CardTitle>
-          <CardDescription>
-            Manage academic years, departments, programs, and batches for{" "}
-            {institution.name}.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-wrap items-center justify-between gap-4">
-          <div className="text-sm text-muted-foreground">
-            {canManageAcademics
-              ? "You have administrative permissions to configure academic structure and switch the active academic year."
-              : "You have read-only access to the institution's academic structure."}
-          </div>
-          <Button asChild variant="outline" size="sm">
-            <Link href="/dashboard/academics">
-              {canManageAcademics ? "Manage Academics" : "View Academics"}
-            </Link>
-          </Button>
-        </CardContent>
-      </Card>
-    </div>
-  );
-}
-
-export default function DashboardPage() {
-  return (
-    <Suspense fallback={<OverviewSkeleton />}>
-      <DashboardOverviewContent />
     </Suspense>
   );
 }
@@ -3678,6 +4219,1395 @@ export function OnboardingForm({ userEmail }: OnboardingFormProps) {
 }
 </file>
 
+<file path="src/components/people/delete-person-dialog.tsx">
+"use client";
+
+import { useTransition } from "react";
+import { toast } from "sonner";
+import type { PeopleActionResult } from "@/app/dashboard/people/actions";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+
+interface DeletePersonDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  description: string;
+  onConfirm: () => Promise<PeopleActionResult>;
+}
+
+export function DeletePersonDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  onConfirm,
+}: DeletePersonDialogProps) {
+  const [isPending, startTransition] = useTransition();
+
+  const handleConfirm = () => {
+    startTransition(async () => {
+      const result = await onConfirm();
+      if (result.ok) {
+        toast.success(result.message);
+        onOpenChange(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+            disabled={isPending}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            onClick={handleConfirm}
+            disabled={isPending}
+          >
+            {isPending ? "Deleting..." : "Delete"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+</file>
+
+<file path="src/components/people/faculty-tab.tsx">
+"use client";
+
+import { useMemo, useState, useTransition } from "react";
+import { Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createFacultyAction,
+  deleteFacultyAction,
+  updateFacultyAction,
+} from "@/app/dashboard/people/actions";
+import { DeletePersonDialog } from "@/components/people/delete-person-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import type { Department, FacultyWithDepartment } from "@/types";
+
+interface FacultyTabProps {
+  faculty: FacultyWithDepartment[];
+  departments: Department[];
+}
+
+export function FacultyTab({ faculty, departments }: FacultyTabProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [departmentFilter, setDepartmentFilter] = useState<string>("all");
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<FacultyWithDepartment | null>(null);
+  const [deleteTarget, setDeleteTarget] =
+    useState<FacultyWithDepartment | null>(null);
+
+  const [employeeCode, setEmployeeCode] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+  const [departmentId, setDepartmentId] = useState<string>("none");
+  const [designation, setDesignation] = useState("Assistant Professor");
+  const [joiningDate, setJoiningDate] = useState("");
+  const [isActive, setIsActive] = useState(true);
+  const [isPending, startTransition] = useTransition();
+
+  const filteredFaculty = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return faculty.filter((member) => {
+      const matchesDepartment =
+        departmentFilter === "all"
+          ? true
+          : departmentFilter === "unassigned"
+            ? member.department_id === null
+            : member.department_id === departmentFilter;
+
+      if (!matchesDepartment) return false;
+      if (!q) return true;
+
+      return (
+        member.full_name.toLowerCase().includes(q) ||
+        member.employee_code.toLowerCase().includes(q)
+      );
+    });
+  }, [faculty, searchQuery, departmentFilter]);
+
+  const openCreate = () => {
+    setEditing(null);
+    setEmployeeCode("");
+    setFullName("");
+    setEmail("");
+    setPhone("");
+    setDepartmentId(departments[0]?.id ?? "none");
+    setDesignation("Assistant Professor");
+    setJoiningDate("");
+    setIsActive(true);
+    setFormOpen(true);
+  };
+
+  const openEdit = (member: FacultyWithDepartment) => {
+    setEditing(member);
+    setEmployeeCode(member.employee_code);
+    setFullName(member.full_name);
+    setEmail(member.email);
+    setPhone(member.phone ?? "");
+    setDepartmentId(member.department_id ?? "none");
+    setDesignation(member.designation);
+    setJoiningDate(member.joining_date ?? "");
+    setIsActive(member.is_active);
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    startTransition(async () => {
+      const payload = {
+        employee_code: employeeCode,
+        full_name: fullName,
+        email,
+        phone,
+        department_id: departmentId === "none" ? "" : departmentId,
+        designation,
+        joining_date: joiningDate,
+        is_active: isActive,
+      };
+
+      const result = editing
+        ? await updateFacultyAction({ id: editing.id, ...payload })
+        : await createFacultyAction(payload);
+
+      if (result.ok) {
+        toast.success(result.message);
+        setFormOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Faculty</h2>
+          <p className="text-sm text-muted-foreground">
+            Manage teaching staff, designations, and department assignments.
+          </p>
+        </div>
+
+        <Button size="sm" onClick={openCreate} className="gap-1.5">
+          <Plus className="size-4" />
+          Add Faculty
+        </Button>
+      </div>
+
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            placeholder="Search by faculty name or employee code..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="pl-8"
+          />
+        </div>
+
+        <Select value={departmentFilter} onValueChange={setDepartmentFilter}>
+          <SelectTrigger className="w-full sm:w-64">
+            <SelectValue placeholder="Filter by department" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Departments</SelectItem>
+            <SelectItem value="unassigned">Unassigned</SelectItem>
+            {departments.map((dept) => (
+              <SelectItem key={dept.id} value={dept.id}>
+                {dept.name} ({dept.code})
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Employee Code</TableHead>
+              <TableHead>Full Name</TableHead>
+              <TableHead>Department</TableHead>
+              <TableHead>Designation</TableHead>
+              <TableHead>Email / Phone</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {filteredFaculty.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={7}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  {faculty.length === 0
+                    ? "No faculty members added yet."
+                    : "No faculty members match your search or filter."}
+                </TableCell>
+              </TableRow>
+            ) : (
+              filteredFaculty.map((member) => (
+                <TableRow key={member.id}>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {member.employee_code}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">
+                    {member.full_name}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {member.department
+                      ? `${member.department.name} (${member.department.code})`
+                      : "Unassigned"}
+                  </TableCell>
+                  <TableCell>{member.designation}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">
+                    <div>{member.email}</div>
+                    {member.phone && (
+                      <div className="font-mono">{member.phone}</div>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    {member.is_active ? (
+                      <Badge
+                        variant="outline"
+                        className="border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                      >
+                        Active
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="text-muted-foreground">
+                        Inactive
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Edit ${member.full_name}`}
+                        onClick={() => openEdit(member)}
+                      >
+                        <Pencil className="size-4" />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Delete ${member.full_name}`}
+                        onClick={() => setDeleteTarget(member)}
+                      >
+                        <Trash2 className="size-4 text-destructive" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent className="max-w-lg">
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing ? "Edit Faculty Member" : "Add Faculty Member"}
+              </DialogTitle>
+              <DialogDescription>
+                {editing
+                  ? "Update the faculty profile and department assignment."
+                  : "Register a new faculty member in the directory."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-code">Employee Code</Label>
+                  <Input
+                    id="fac-code"
+                    placeholder="FAC-101"
+                    value={employeeCode}
+                    onChange={(e) => setEmployeeCode(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-name">Full Name</Label>
+                  <Input
+                    id="fac-name"
+                    placeholder="Dr. Vikram Menon"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-dept">Department</Label>
+                  <Select value={departmentId} onValueChange={setDepartmentId}>
+                    <SelectTrigger id="fac-dept" className="w-full">
+                      <SelectValue placeholder="Select department" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Unassigned</SelectItem>
+                      {departments.map((dept) => (
+                        <SelectItem key={dept.id} value={dept.id}>
+                          {dept.name} ({dept.code})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-designation">Designation</Label>
+                  <Input
+                    id="fac-designation"
+                    placeholder="Assistant Professor"
+                    value={designation}
+                    onChange={(e) => setDesignation(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-email">Email</Label>
+                  <Input
+                    id="fac-email"
+                    type="email"
+                    placeholder="vikram@college.edu"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-phone">Phone</Label>
+                  <Input
+                    id="fac-phone"
+                    type="tel"
+                    placeholder="+91 98765 43210"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
+                <div className="space-y-1.5">
+                  <Label htmlFor="fac-joining">Joining Date</Label>
+                  <Input
+                    id="fac-joining"
+                    type="date"
+                    value={joiningDate}
+                    onChange={(e) => setJoiningDate(e.target.value)}
+                  />
+                </div>
+                <label className="flex h-9 items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={isActive}
+                    onChange={(e) => setIsActive(e.target.checked)}
+                    className="size-4 rounded border-input accent-primary"
+                  />
+                  Active faculty member
+                </label>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFormOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending
+                  ? "Saving..."
+                  : editing
+                    ? "Save Changes"
+                    : "Create Faculty"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <DeletePersonDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Faculty Member"
+          description={`Delete "${deleteTarget.full_name}" (${deleteTarget.employee_code})? This action cannot be undone.`}
+          onConfirm={() => deleteFacultyAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
+<file path="src/components/people/import-students-dialog.tsx">
+"use client";
+
+import { useState, useTransition } from "react";
+import { AlertCircle, CheckCircle2, Download, Upload } from "lucide-react";
+import { toast } from "sonner";
+import { bulkImportStudentsAction } from "@/app/dashboard/people/actions";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  getSampleStudentsCsv,
+  parseCsvRows,
+  STUDENT_CSV_HEADERS,
+} from "@/lib/csv";
+import { csvStudentRowSchema } from "@/lib/validations/people";
+import type { Batch } from "@/types";
+
+interface ParsedStudentRow {
+  roll_number: string;
+  full_name: string;
+  email?: string;
+  phone?: string;
+  guardian_name?: string;
+  guardian_phone?: string;
+  admission_date?: string;
+}
+
+interface RowValidationError {
+  rowNumber: number;
+  message: string;
+}
+
+interface ImportStudentsDialogProps {
+  batches: Batch[];
+}
+
+export function ImportStudentsDialog({ batches }: ImportStudentsDialogProps) {
+  const [open, setOpen] = useState(false);
+  const [targetBatchId, setTargetBatchId] = useState<string>("none");
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [validRows, setValidRows] = useState<ParsedStudentRow[]>([]);
+  const [rowErrors, setRowErrors] = useState<RowValidationError[]>([]);
+  const [totalDataRows, setTotalDataRows] = useState(0);
+  const [importSummary, setImportSummary] = useState<{
+    inserted: number;
+    skipped: number;
+  } | null>(null);
+  const [isPending, startTransition] = useTransition();
+
+  const resetState = () => {
+    setFileName(null);
+    setValidRows([]);
+    setRowErrors([]);
+    setTotalDataRows(0);
+    setImportSummary(null);
+    setTargetBatchId(batches[0]?.id ?? "none");
+  };
+
+  const handleDownloadSample = () => {
+    const blob = new Blob([getSampleStudentsCsv()], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "students_sample.csv";
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    setImportSummary(null);
+
+    if (!file) {
+      setFileName(null);
+      setValidRows([]);
+      setRowErrors([]);
+      setTotalDataRows(0);
+      return;
+    }
+
+    setFileName(file.name);
+    const text = await file.text();
+    const rawRows = parseCsvRows(text);
+
+    if (rawRows.length < 2) {
+      setTotalDataRows(0);
+      setValidRows([]);
+      setRowErrors([
+        {
+          rowNumber: 1,
+          message:
+            "CSV must include a header row and at least one student data row.",
+        },
+      ]);
+      return;
+    }
+
+    const headerCells = rawRows[0].map((h) => h.toLowerCase().trim());
+    const headerIndex = new Map<string, number>();
+    headerCells.forEach((col, idx) => {
+      headerIndex.set(col, idx);
+    });
+
+    if (
+      !headerIndex.has("roll_number") ||
+      !headerIndex.has("full_name")
+    ) {
+      setTotalDataRows(rawRows.length - 1);
+      setValidRows([]);
+      setRowErrors([
+        {
+          rowNumber: 1,
+          message: `Missing required columns. Expected header: ${STUDENT_CSV_HEADERS.join(",")}`,
+        },
+      ]);
+      return;
+    }
+
+    const getCell = (cells: string[], key: string) => {
+      const idx = headerIndex.get(key);
+      return idx !== undefined ? (cells[idx] ?? "").trim() : "";
+    };
+
+    const parsedValid: ParsedStudentRow[] = [];
+    const errors: RowValidationError[] = [];
+
+    for (let i = 1; i < rawRows.length; i += 1) {
+      const cells = rawRows[i];
+      const candidate = {
+        roll_number: getCell(cells, "roll_number"),
+        full_name: getCell(cells, "full_name"),
+        email: getCell(cells, "email"),
+        phone: getCell(cells, "phone"),
+        guardian_name: getCell(cells, "guardian_name"),
+        guardian_phone: getCell(cells, "guardian_phone"),
+        admission_date: getCell(cells, "admission_date"),
+      };
+
+      const check = csvStudentRowSchema.safeParse(candidate);
+      if (!check.success) {
+        errors.push({
+          rowNumber: i + 1,
+          message: check.error.issues[0]?.message ?? "Invalid row format",
+        });
+      } else {
+        parsedValid.push({
+          roll_number: check.data.roll_number,
+          full_name: check.data.full_name,
+          email: check.data.email ?? undefined,
+          phone: check.data.phone ?? undefined,
+          guardian_name: check.data.guardian_name ?? undefined,
+          guardian_phone: check.data.guardian_phone ?? undefined,
+          admission_date: check.data.admission_date ?? undefined,
+        });
+      }
+    }
+
+    setTotalDataRows(rawRows.length - 1);
+    setValidRows(parsedValid);
+    setRowErrors(errors);
+  };
+
+  const handleImport = () => {
+    if (validRows.length === 0) {
+      toast.error("No valid student rows to import.");
+      return;
+    }
+
+    startTransition(async () => {
+      const result = await bulkImportStudentsAction({
+        batch_id: targetBatchId === "none" ? null : targetBatchId,
+        rows: validRows,
+      });
+
+      if (!result.ok) {
+        toast.error(result.message);
+        return;
+      }
+
+      if (result.data) {
+        setImportSummary(result.data);
+      }
+      toast.success(result.message);
+    });
+  };
+
+  const previewRows = validRows.slice(0, 5);
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen) => {
+        setOpen(nextOpen);
+        if (nextOpen) {
+          resetState();
+        }
+      }}
+    >
+      <DialogTrigger asChild>
+        <Button variant="outline" size="sm" className="gap-1.5">
+          <Upload className="size-4" />
+          Import CSV
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Bulk Import Students (CSV)</DialogTitle>
+          <DialogDescription>
+            Upload a CSV file to import students into a selected batch. Duplicate
+            roll numbers are automatically skipped.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="min-w-56 flex-1 space-y-1.5">
+              <Label htmlFor="csv-target-batch">Target Batch</Label>
+              <Select value={targetBatchId} onValueChange={setTargetBatchId}>
+                <SelectTrigger id="csv-target-batch" className="w-full">
+                  <SelectValue placeholder="Select target batch" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">No Batch (Unassigned)</SelectItem>
+                  {batches.map((batch) => (
+                    <SelectItem key={batch.id} value={batch.id}>
+                      {batch.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleDownloadSample}
+              className="gap-1.5"
+            >
+              <Download className="size-4" />
+              Download Sample CSV
+            </Button>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="csv-file-input">CSV File</Label>
+            <Input
+              id="csv-file-input"
+              type="file"
+              accept=".csv,text/csv"
+              onChange={handleFileChange}
+            />
+            {fileName && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-muted-foreground">
+                <span>File: {fileName}</span>
+                <Badge variant="outline">Total Rows: {totalDataRows}</Badge>
+                <Badge variant="secondary">Valid: {validRows.length}</Badge>
+                {rowErrors.length > 0 && (
+                  <Badge variant="destructive">
+                    Invalid: {rowErrors.length}
+                  </Badge>
+                )}
+              </div>
+            )}
+          </div>
+
+          {rowErrors.length > 0 && (
+            <div className="max-h-32 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+              <div className="mb-1 flex items-center gap-1.5 font-medium">
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span>Row Validation Errors</span>
+              </div>
+              <ul className="space-y-0.5 pl-5 list-disc">
+                {rowErrors.slice(0, 10).map((err, idx) => (
+                  <li key={`${err.rowNumber}-${idx}`}>
+                    Row {err.rowNumber}: {err.message}
+                  </li>
+                ))}
+                {rowErrors.length > 10 && (
+                  <li>...and {rowErrors.length - 10} more error(s).</li>
+                )}
+              </ul>
+            </div>
+          )}
+
+          {previewRows.length > 0 && (
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-muted-foreground">
+                Preview (first {previewRows.length} of {validRows.length} valid
+                rows)
+              </p>
+              <div className="overflow-x-auto rounded-md border border-border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Roll No</TableHead>
+                      <TableHead>Full Name</TableHead>
+                      <TableHead>Email</TableHead>
+                      <TableHead>Phone</TableHead>
+                      <TableHead>Admission</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {previewRows.map((row, idx) => (
+                      <TableRow key={`${row.roll_number}-${idx}`}>
+                        <TableCell className="font-mono text-xs">
+                          {row.roll_number}
+                        </TableCell>
+                        <TableCell className="text-xs font-medium">
+                          {row.full_name}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {row.email || "—"}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {row.phone || "—"}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs text-muted-foreground">
+                          {row.admission_date || "—"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+
+          {importSummary && (
+            <div className="flex items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+              <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <span>
+                Import complete: <strong>{importSummary.inserted}</strong>{" "}
+                inserted, <strong>{importSummary.skipped}</strong> skipped
+                (duplicate roll numbers).
+              </span>
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => setOpen(false)}
+            disabled={isPending}
+          >
+            Close
+          </Button>
+          <Button
+            type="button"
+            onClick={handleImport}
+            disabled={isPending || validRows.length === 0}
+          >
+            {isPending
+              ? "Importing..."
+              : `Import ${validRows.length} Valid Student${validRows.length === 1 ? "" : "s"}`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+</file>
+
+<file path="src/components/people/people-tabs.tsx">
+"use client";
+
+import { FacultyTab } from "@/components/people/faculty-tab";
+import { StudentsTab } from "@/components/people/students-tab";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import type {
+  Batch,
+  Department,
+  FacultyWithDepartment,
+  StudentWithBatch,
+} from "@/types";
+
+interface PeopleTabsProps {
+  students: StudentWithBatch[];
+  faculty: FacultyWithDepartment[];
+  batches: Batch[];
+  departments: Department[];
+}
+
+export function PeopleTabs({
+  students,
+  faculty,
+  batches,
+  departments,
+}: PeopleTabsProps) {
+  return (
+    <Tabs defaultValue="students" className="space-y-4">
+      <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1 sm:w-fit">
+        <TabsTrigger value="students">
+          Students ({students.length})
+        </TabsTrigger>
+        <TabsTrigger value="faculty">Faculty ({faculty.length})</TabsTrigger>
+      </TabsList>
+
+      <TabsContent value="students">
+        <StudentsTab students={students} batches={batches} />
+      </TabsContent>
+
+      <TabsContent value="faculty">
+        <FacultyTab faculty={faculty} departments={departments} />
+      </TabsContent>
+    </Tabs>
+  );
+}
+</file>
+
+<file path="src/components/people/students-tab.tsx">
+"use client";
+
+import { useMemo, useState, useTransition } from "react";
+import { Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { toast } from "sonner";
+import {
+  createStudentAction,
+  deleteStudentAction,
+  updateStudentAction,
+} from "@/app/dashboard/people/actions";
+import { DeletePersonDialog } from "@/components/people/delete-person-dialog";
+import { ImportStudentsDialog } from "@/components/people/import-students-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { STUDENT_STATUSES } from "@/lib/validations/people";
+import type { Batch, StudentStatus, StudentWithBatch } from "@/types";
+
+interface StudentsTabProps {
+  students: StudentWithBatch[];
+  batches: Batch[];
+}
+
+const STATUS_BADGE_CLASS: Record<StudentStatus, string> = {
+  active:
+    "border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300",
+  graduated:
+    "border-slate-400/50 bg-secondary text-secondary-foreground",
+  dropped:
+    "border-border bg-muted text-muted-foreground",
+  suspended:
+    "border-destructive/40 bg-destructive/10 text-destructive",
+};
+
+export function StudentsTab({ students, batches }: StudentsTabProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [batchFilter, setBatchFilter] = useState<string>("all");
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<StudentWithBatch | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<StudentWithBatch | null>(
+    null
+  );
+
+  const [rollNumber, setRollNumber] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [batchId, setBatchId] = useState<string>("none");
+  const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
+  const [guardianName, setGuardianName] = useState("");
+  const [guardianPhone, setGuardianPhone] = useState("");
+  const [admissionDate, setAdmissionDate] = useState("");
+  const [status, setStatus] = useState<StudentStatus>("active");
+  const [isPending, startTransition] = useTransition();
+
+  const filteredStudents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return students.filter((student) => {
+      const matchesBatch =
+        batchFilter === "all"
+          ? true
+          : batchFilter === "unassigned"
+            ? student.batch_id === null
+            : student.batch_id === batchFilter;
+
+      if (!matchesBatch) return false;
+      if (!q) return true;
+
+      return (
+        student.full_name.toLowerCase().includes(q) ||
+        student.roll_number.toLowerCase().includes(q)
+      );
+    });
+  }, [students, searchQuery, batchFilter]);
+
+  const openCreate = () => {
+    setEditing(null);
+    setRollNumber("");
+    setFullName("");
+    setBatchId(batches[0]?.id ?? "none");
+    setEmail("");
+    setPhone("");
+    setGuardianName("");
+    setGuardianPhone("");
+    setAdmissionDate("");
+    setStatus("active");
+    setFormOpen(true);
+  };
+
+  const openEdit = (student: StudentWithBatch) => {
+    setEditing(student);
+    setRollNumber(student.roll_number);
+    setFullName(student.full_name);
+    setBatchId(student.batch_id ?? "none");
+    setEmail(student.email ?? "");
+    setPhone(student.phone ?? "");
+    setGuardianName(student.guardian_name ?? "");
+    setGuardianPhone(student.guardian_phone ?? "");
+    setAdmissionDate(student.admission_date ?? "");
+    setStatus(student.status);
+    setFormOpen(true);
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    startTransition(async () => {
+      const payload = {
+        roll_number: rollNumber,
+        full_name: fullName,
+        batch_id: batchId === "none" ? "" : batchId,
+        email,
+        phone,
+        guardian_name: guardianName,
+        guardian_phone: guardianPhone,
+        admission_date: admissionDate,
+        status,
+      };
+
+      const result = editing
+        ? await updateStudentAction({ id: editing.id, ...payload })
+        : await createStudentAction(payload);
+
+      if (result.ok) {
+        toast.success(result.message);
+        setFormOpen(false);
+      } else {
+        toast.error(result.message);
+      }
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-semibold">Students</h2>
+          <p className="text-sm text-muted-foreground">
+            Manage enrolled students individually or import batches via CSV.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <ImportStudentsDialog batches={batches} />
+          <Button size="sm" onClick={openCreate} className="gap-1.5">
+            <Plus className="size-4" />
+            Add Student
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            placeholder="Search by student name or roll number..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="pl-8"
+          />
+        </div>
+
+        <Select value={batchFilter} onValueChange={setBatchFilter}>
+          <SelectTrigger className="w-full sm:w-64">
+            <SelectValue placeholder="Filter by batch" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Batches</SelectItem>
+            <SelectItem value="unassigned">Unassigned</SelectItem>
+            {batches.map((batch) => (
+              <SelectItem key={batch.id} value={batch.id}>
+                {batch.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="rounded-lg border border-border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Roll Number</TableHead>
+              <TableHead>Full Name</TableHead>
+              <TableHead>Batch</TableHead>
+              <TableHead>Email / Phone</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {filteredStudents.length === 0 ? (
+              <TableRow>
+                <TableCell
+                  colSpan={6}
+                  className="h-24 text-center text-muted-foreground"
+                >
+                  {students.length === 0
+                    ? "No students added yet."
+                    : "No students match your search or filter."}
+                </TableCell>
+              </TableRow>
+            ) : (
+              filteredStudents.map((student) => (
+                <TableRow key={student.id}>
+                  <TableCell>
+                    <Badge variant="outline" className="font-mono">
+                      {student.roll_number}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-medium">
+                    {student.full_name}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {student.batch ? student.batch.name : "Unassigned"}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground">
+                    <div>{student.email || "—"}</div>
+                    {student.phone && (
+                      <div className="font-mono">{student.phone}</div>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Badge
+                      variant="outline"
+                      className={`capitalize ${STATUS_BADGE_CLASS[student.status]}`}
+                    >
+                      {student.status}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex items-center justify-end gap-1">
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Edit ${student.full_name}`}
+                        onClick={() => openEdit(student)}
+                      >
+                        <Pencil className="size-4" />
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Delete ${student.full_name}`}
+                        onClick={() => setDeleteTarget(student)}
+                      >
+                        <Trash2 className="size-4 text-destructive" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      <Dialog open={formOpen} onOpenChange={setFormOpen}>
+        <DialogContent className="max-w-lg">
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>
+                {editing ? "Edit Student" : "Add Student"}
+              </DialogTitle>
+              <DialogDescription>
+                {editing
+                  ? "Update the student record details."
+                  : "Register a new student in the institution directory."}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-roll">Roll Number</Label>
+                  <Input
+                    id="stu-roll"
+                    placeholder="2026CSE001"
+                    value={rollNumber}
+                    onChange={(e) => setRollNumber(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-name">Full Name</Label>
+                  <Input
+                    id="stu-name"
+                    placeholder="Aarav Sharma"
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-batch">Batch</Label>
+                  <Select value={batchId} onValueChange={setBatchId}>
+                    <SelectTrigger id="stu-batch" className="w-full">
+                      <SelectValue placeholder="Select batch" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Unassigned</SelectItem>
+                      {batches.map((batch) => (
+                        <SelectItem key={batch.id} value={batch.id}>
+                          {batch.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-status">Status</Label>
+                  <Select
+                    value={status}
+                    onValueChange={(val) => setStatus(val as StudentStatus)}
+                  >
+                    <SelectTrigger id="stu-status" className="w-full capitalize">
+                      <SelectValue placeholder="Select status" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {STUDENT_STATUSES.map((item) => (
+                        <SelectItem
+                          key={item}
+                          value={item}
+                          className="capitalize"
+                        >
+                          {item}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-email">Email</Label>
+                  <Input
+                    id="stu-email"
+                    type="email"
+                    placeholder="student@college.edu"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-phone">Phone</Label>
+                  <Input
+                    id="stu-phone"
+                    type="tel"
+                    placeholder="+91 98765 43210"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-guardian-name">Guardian Name</Label>
+                  <Input
+                    id="stu-guardian-name"
+                    placeholder="Rajesh Sharma"
+                    value={guardianName}
+                    onChange={(e) => setGuardianName(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="stu-guardian-phone">Guardian Phone</Label>
+                  <Input
+                    id="stu-guardian-phone"
+                    type="tel"
+                    placeholder="+91 98765 43211"
+                    value={guardianPhone}
+                    onChange={(e) => setGuardianPhone(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="stu-admission">Admission Date</Label>
+                <Input
+                  id="stu-admission"
+                  type="date"
+                  value={admissionDate}
+                  onChange={(e) => setAdmissionDate(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setFormOpen(false)}
+                disabled={isPending}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" disabled={isPending}>
+                {isPending
+                  ? "Saving..."
+                  : editing
+                    ? "Save Changes"
+                    : "Create Student"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {deleteTarget && (
+        <DeletePersonDialog
+          open={Boolean(deleteTarget)}
+          onOpenChange={(open) => {
+            if (!open) setDeleteTarget(null);
+          }}
+          title="Delete Student"
+          description={`Delete "${deleteTarget.full_name}" (${deleteTarget.roll_number})? This action cannot be undone.`}
+          onConfirm={() => deleteStudentAction({ id: deleteTarget.id })}
+        />
+      )}
+    </div>
+  );
+}
+</file>
+
 <file path="src/components/ui/badge.tsx">
 import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
@@ -4952,93 +6882,233 @@ export const onboardInstitutionSchema = z.object({
 });
 </file>
 
-<file path="src/lib/navigation.ts">
-import type { UserRole } from "@/types";
+<file path="src/lib/validations/people.ts">
+import { z } from "zod";
 
-export type NavIconKey =
-  | "overview"
-  | "academics"
-  | "people"
-  | "attendance"
-  | "fees"
-  | "audit";
+const uuidSchema = z.string().uuid("Invalid identifier");
 
-export interface DashboardNavItem {
-  title: string;
-  href: string;
-  icon: NavIconKey;
-  roles: readonly UserRole[];
-  disabled?: boolean;
-  badge?: string;
+const optionalTrimmedString = (maxLength: number) =>
+  z
+    .string()
+    .trim()
+    .max(maxLength, `Must be ${maxLength} characters or less`)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null));
+
+const optionalDateSchema = z
+  .string()
+  .trim()
+  .optional()
+  .refine((v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v), {
+    message: "Date must be in YYYY-MM-DD format",
+  })
+  .transform((v) => (v && v.length > 0 ? v : null));
+
+const optionalEmailSchema = z
+  .string()
+  .trim()
+  .optional()
+  .refine((v) => !v || z.string().email().safeParse(v).success, {
+    message: "Enter a valid email address",
+  })
+  .transform((v) => (v && v.length > 0 ? v : null));
+
+export const STUDENT_STATUSES = [
+  "active",
+  "graduated",
+  "dropped",
+  "suspended",
+] as const;
+
+export const studentStatusSchema = z.enum(STUDENT_STATUSES);
+
+export const personIdSchema = z.object({
+  id: uuidSchema,
+});
+
+export const studentInputSchema = z.object({
+  roll_number: z
+    .string()
+    .trim()
+    .min(1, "Roll number is required")
+    .max(40, "Roll number must be 40 characters or less"),
+  full_name: z
+    .string()
+    .trim()
+    .min(2, "Full name must be at least 2 characters")
+    .max(140, "Full name is too long"),
+  batch_id: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null))
+    .refine((v) => v === null || uuidSchema.safeParse(v).success, {
+      message: "Invalid batch selection",
+    }),
+  email: optionalEmailSchema,
+  phone: optionalTrimmedString(30),
+  guardian_name: optionalTrimmedString(140),
+  guardian_phone: optionalTrimmedString(30),
+  admission_date: optionalDateSchema,
+  status: studentStatusSchema.default("active"),
+});
+
+export const updateStudentSchema = studentInputSchema.extend({
+  id: uuidSchema,
+});
+
+export const csvStudentRowSchema = z.object({
+  roll_number: z
+    .string()
+    .trim()
+    .min(1, "roll_number is required")
+    .max(40, "roll_number is too long"),
+  full_name: z
+    .string()
+    .trim()
+    .min(2, "full_name must be at least 2 characters")
+    .max(140, "full_name is too long"),
+  email: optionalEmailSchema,
+  phone: optionalTrimmedString(30),
+  guardian_name: optionalTrimmedString(140),
+  guardian_phone: optionalTrimmedString(30),
+  admission_date: optionalDateSchema,
+});
+
+export const bulkImportStudentsSchema = z.object({
+  batch_id: z
+    .string()
+    .trim()
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null))
+    .refine((v) => v === null || uuidSchema.safeParse(v).success, {
+      message: "Invalid batch selection",
+    }),
+  rows: z
+    .array(csvStudentRowSchema)
+    .min(1, "At least one valid student row is required")
+    .max(1000, "Cannot import more than 1000 students at once"),
+});
+
+export const facultyInputSchema = z.object({
+  employee_code: z
+    .string()
+    .trim()
+    .min(1, "Employee code is required")
+    .max(40, "Employee code must be 40 characters or less"),
+  full_name: z
+    .string()
+    .trim()
+    .min(2, "Full name must be at least 2 characters")
+    .max(140, "Full name is too long"),
+  email: z.string().trim().email("Enter a valid email address"),
+  phone: optionalTrimmedString(30),
+  department_id: z
+    .string()
+    .trim()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : null))
+    .refine((v) => v === null || uuidSchema.safeParse(v).success, {
+      message: "Invalid department selection",
+    }),
+  designation: z
+    .string()
+    .trim()
+    .min(2, "Designation is required")
+    .max(100, "Designation is too long")
+    .default("Assistant Professor"),
+  joining_date: optionalDateSchema,
+  is_active: z.boolean().default(true),
+});
+
+export const updateFacultySchema = facultyInputSchema.extend({
+  id: uuidSchema,
+});
+</file>
+
+<file path="src/lib/csv.ts">
+export const STUDENT_CSV_HEADERS = [
+  "roll_number",
+  "full_name",
+  "email",
+  "phone",
+  "guardian_name",
+  "guardian_phone",
+  "admission_date",
+] as const;
+
+export function getSampleStudentsCsv(): string {
+  return [
+    STUDENT_CSV_HEADERS.join(","),
+    "2026CSE001,Aarav Sharma,aarav.sharma@college.edu,+919876543210,Rajesh Sharma,+919876543211,2026-08-01",
+    '2026CSE002,"Meera, Nair",meera.nair@college.edu,+919876543220,Suresh Nair,+919876543221,2026-08-01',
+  ].join("\n");
 }
 
-export const ROLE_LABELS: Record<UserRole, string> = {
-  super_admin: "Super Admin",
-  principal: "Principal",
-  hod: "HOD",
-  faculty: "Faculty",
-  accountant: "Accountant",
-  student: "Student",
-};
+/**
+ * Parses an RFC-4180 CSV string into raw string rows, supporting quoted fields,
+ * escaped quotes (""), commas inside quotes, CRLF/LF newlines, and UTF-8 BOM.
+ */
+export function parseCsvRows(input: string): string[][] {
+  const text = input.replace(/^\uFEFF/, "");
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentField = "";
+  let inQuotes = false;
 
-const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
-  "super_admin",
-  "principal",
-]);
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
 
-export function isAcademicAdminRole(role: UserRole): boolean {
-  return ACADEMIC_ADMIN_ROLES.has(role);
-}
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          currentField += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        currentField += ch;
+      }
+      continue;
+    }
 
-export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
-  {
-    title: "Overview",
-    href: "/dashboard",
-    icon: "overview",
-    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
-  },
-  {
-    title: "Academics",
-    href: "/dashboard/academics",
-    icon: "academics",
-    roles: ["super_admin", "principal", "hod", "faculty", "student"],
-  },
-  {
-    title: "People",
-    href: "#people",
-    icon: "people",
-    roles: ["super_admin", "principal", "hod"],
-    disabled: true,
-    badge: "Soon",
-  },
-  {
-    title: "Attendance",
-    href: "#attendance",
-    icon: "attendance",
-    roles: ["super_admin", "principal", "hod", "faculty", "student"],
-    disabled: true,
-    badge: "Soon",
-  },
-  {
-    title: "Fees",
-    href: "#fees",
-    icon: "fees",
-    roles: ["super_admin", "principal", "accountant", "student"],
-    disabled: true,
-    badge: "Soon",
-  },
-  {
-    title: "Audit Logs",
-    href: "#audit-logs",
-    icon: "audit",
-    roles: ["super_admin", "principal"],
-    disabled: true,
-    badge: "Soon",
-  },
-];
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      currentRow.push(currentField.trim());
+      currentField = "";
+    } else if (ch === "\r") {
+      if (text[i + 1] === "\n") {
+        i += 1;
+      }
+      currentRow.push(currentField.trim());
+      if (currentRow.some((cell) => cell.length > 0)) {
+        rows.push(currentRow);
+      }
+      currentRow = [];
+      currentField = "";
+    } else if (ch === "\n") {
+      currentRow.push(currentField.trim());
+      if (currentRow.some((cell) => cell.length > 0)) {
+        rows.push(currentRow);
+      }
+      currentRow = [];
+      currentField = "";
+    } else {
+      currentField += ch;
+    }
+  }
 
-export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
-  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
+  if (currentField.length > 0 || currentRow.length > 0) {
+    currentRow.push(currentField.trim());
+    if (currentRow.some((cell) => cell.length > 0)) {
+      rows.push(currentRow);
+    }
+  }
+
+  return rows;
 }
 </file>
 
@@ -5728,6 +7798,152 @@ CREATE POLICY "Principals and super admins can delete batches"
   );
 </file>
 
+<file path="supabase/migrations/004_people_schema.sql">
+-- 004_people_schema.sql
+-- Universal Multi-Tenant College ERP (UniERP) - Students & Faculty Directory with RLS
+
+-- ============================================================================
+-- 1. Students & Faculty Tables
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.students (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  profile_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  batch_id uuid REFERENCES public.batches(id) ON DELETE SET NULL,
+  roll_number text NOT NULL,
+  full_name text NOT NULL,
+  email text,
+  phone text,
+  guardian_name text,
+  guardian_phone text,
+  admission_date date,
+  status text NOT NULL DEFAULT 'active',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT students_institution_roll_number_key UNIQUE (institution_id, roll_number),
+  CONSTRAINT students_status_check CHECK (status IN ('active', 'graduated', 'dropped', 'suspended'))
+);
+
+CREATE TABLE IF NOT EXISTS public.faculty (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  institution_id uuid NOT NULL REFERENCES public.institutions(id) ON DELETE CASCADE,
+  profile_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  department_id uuid REFERENCES public.departments(id) ON DELETE SET NULL,
+  employee_code text NOT NULL,
+  full_name text NOT NULL,
+  email text NOT NULL,
+  phone text,
+  designation text NOT NULL DEFAULT 'Assistant Professor',
+  joining_date date,
+  is_active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT faculty_institution_employee_code_key UNIQUE (institution_id, employee_code)
+);
+
+-- ============================================================================
+-- 2. Multi-Tenant Indexes
+-- ============================================================================
+
+CREATE INDEX IF NOT EXISTS idx_students_institution_batch
+  ON public.students (institution_id, batch_id);
+
+CREATE INDEX IF NOT EXISTS idx_students_institution_status
+  ON public.students (institution_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_faculty_institution_department
+  ON public.faculty (institution_id, department_id);
+
+CREATE INDEX IF NOT EXISTS idx_faculty_institution_active
+  ON public.faculty (institution_id, is_active);
+
+-- ============================================================================
+-- 3. Enable Row-Level Security (RLS)
+-- ============================================================================
+
+ALTER TABLE public.students ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.faculty ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================================
+-- 4. RLS Policies
+-- ============================================================================
+
+-- ---- students ----
+CREATE POLICY "Authenticated users can view own institution students"
+  ON public.students
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Admins and HODs can insert students in their institution"
+  ON public.students
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can update students in their institution"
+  ON public.students
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can delete students in their institution"
+  ON public.students
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+-- ---- faculty ----
+CREATE POLICY "Authenticated users can view own institution faculty"
+  ON public.faculty
+  FOR SELECT
+  TO authenticated
+  USING (institution_id = public.get_user_institution_id());
+
+CREATE POLICY "Admins and HODs can insert faculty in their institution"
+  ON public.faculty
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can update faculty in their institution"
+  ON public.faculty
+  FOR UPDATE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  )
+  WITH CHECK (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+
+CREATE POLICY "Admins and HODs can delete faculty in their institution"
+  ON public.faculty
+  FOR DELETE
+  TO authenticated
+  USING (
+    institution_id = public.get_user_institution_id()
+    AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
+  );
+</file>
+
 <file path=".gitignore">
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
@@ -5907,6 +8123,246 @@ export async function signOutAction() {
   }
 
   redirect("/login");
+}
+</file>
+
+<file path="src/app/dashboard/page.tsx">
+import { Suspense } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Building,
+  Calendar,
+  GraduationCap,
+  Layers,
+  UserCheck,
+  Users,
+} from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { getDashboardContext } from "@/lib/auth/session";
+import {
+  isAcademicAdminRole,
+  isPeopleAdminRole,
+  ROLE_LABELS,
+} from "@/lib/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+function OverviewSkeleton() {
+  return (
+    <div className="space-y-6">
+      <div className="h-8 w-56 animate-pulse rounded-md bg-muted" />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className="h-32 animate-pulse rounded-xl border border-border bg-card"
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+async function DashboardOverviewContent() {
+  const { profile, institution, activeAcademicYear } =
+    await getDashboardContext();
+  const supabase = await createClient();
+
+  const [departmentsRes, programsRes, batchesRes, studentsRes, facultyRes] =
+    await Promise.all([
+      supabase
+        .from("departments")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("programs")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("batches")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("students")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+      supabase
+        .from("faculty")
+        .select("id", { count: "exact", head: true })
+        .eq("institution_id", institution.id),
+    ]);
+
+  const totalDepartments = departmentsRes.count ?? 0;
+  const totalPrograms = programsRes.count ?? 0;
+  const totalBatches = batchesRes.count ?? 0;
+  const totalStudents = studentsRes.count ?? 0;
+  const totalFaculty = facultyRes.count ?? 0;
+  const canManageAcademics = isAcademicAdminRole(profile.role);
+  const canManagePeople = isPeopleAdminRole(profile.role);
+
+  const statCards = [
+    {
+      title: "Total Students",
+      value: String(totalStudents),
+      subtitle: "Enrolled student records",
+      icon: Users,
+    },
+    {
+      title: "Total Faculty",
+      value: String(totalFaculty),
+      subtitle: "Teaching staff profiles",
+      icon: UserCheck,
+    },
+    {
+      title: "Total Departments",
+      value: String(totalDepartments),
+      subtitle: "Configured academic departments",
+      icon: Building,
+    },
+    {
+      title: "Total Programs",
+      value: String(totalPrograms),
+      subtitle: "Degree & diploma offerings",
+      icon: GraduationCap,
+    },
+    {
+      title: "Total Batches",
+      value: String(totalBatches),
+      subtitle: "Active & historical sections",
+      icon: Layers,
+    },
+  ];
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            Institution Overview
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Signed in as {profile.full_name} ({ROLE_LABELS[profile.role]}) ·{" "}
+            {institution.name}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {canManagePeople && (
+            <Button asChild variant="outline" size="sm">
+              <Link href="/dashboard/people">People Directory</Link>
+            </Button>
+          )}
+          {canManageAcademics && (
+            <Button asChild size="sm">
+              <Link href="/dashboard/academics">Configure Academics</Link>
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {statCards.map((stat) => {
+          const Icon = stat.icon;
+          return (
+            <Card key={stat.title}>
+              <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground">
+                  {stat.title}
+                </CardTitle>
+                <Icon className="size-4 text-muted-foreground" />
+              </CardHeader>
+              <CardContent>
+                <div className="text-2xl font-semibold tracking-tight">
+                  {stat.value}
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {stat.subtitle}
+                </p>
+              </CardContent>
+            </Card>
+          );
+        })}
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Active Academic Year
+            </CardTitle>
+            {activeAcademicYear ? (
+              <Calendar className="size-4 text-muted-foreground" />
+            ) : (
+              <AlertTriangle className="size-4 text-amber-600 dark:text-amber-400" />
+            )}
+          </CardHeader>
+          <CardContent>
+            {activeAcademicYear ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-2xl font-semibold tracking-tight">
+                    {activeAcademicYear.name}
+                  </span>
+                  <Badge variant="secondary" className="text-xs">
+                    Current
+                  </Badge>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {activeAcademicYear.start_date} to{" "}
+                  {activeAcademicYear.end_date}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="text-lg font-semibold tracking-tight text-amber-700 dark:text-amber-300">
+                  No Active Year
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Set a current academic year in Academics.
+                </p>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Academic Configuration</CardTitle>
+          <CardDescription>
+            Manage academic years, departments, programs, and batches for{" "}
+            {institution.name}.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4">
+          <div className="text-sm text-muted-foreground">
+            {canManageAcademics
+              ? "You have administrative permissions to configure academic structure and switch the active academic year."
+              : "You have read-only access to the institution's academic structure."}
+          </div>
+          <Button asChild variant="outline" size="sm">
+            <Link href="/dashboard/academics">
+              {canManageAcademics ? "Manage Academics" : "View Academics"}
+            </Link>
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense fallback={<OverviewSkeleton />}>
+      <DashboardOverviewContent />
+    </Suspense>
+  );
 }
 </file>
 
@@ -6232,6 +8688,104 @@ export async function updateSession(request: NextRequest) {
 }
 </file>
 
+<file path="src/lib/navigation.ts">
+import type { UserRole } from "@/types";
+
+export type NavIconKey =
+  | "overview"
+  | "academics"
+  | "people"
+  | "attendance"
+  | "fees"
+  | "audit";
+
+export interface DashboardNavItem {
+  title: string;
+  href: string;
+  icon: NavIconKey;
+  roles: readonly UserRole[];
+  disabled?: boolean;
+  badge?: string;
+}
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  super_admin: "Super Admin",
+  principal: "Principal",
+  hod: "HOD",
+  faculty: "Faculty",
+  accountant: "Accountant",
+  student: "Student",
+};
+
+const ACADEMIC_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+]);
+
+const PEOPLE_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+  "hod",
+]);
+
+export function isAcademicAdminRole(role: UserRole): boolean {
+  return ACADEMIC_ADMIN_ROLES.has(role);
+}
+
+export function isPeopleAdminRole(role: UserRole): boolean {
+  return PEOPLE_ADMIN_ROLES.has(role);
+}
+
+export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
+  {
+    title: "Overview",
+    href: "/dashboard",
+    icon: "overview",
+    roles: ["super_admin", "principal", "hod", "faculty", "accountant", "student"],
+  },
+  {
+    title: "Academics",
+    href: "/dashboard/academics",
+    icon: "academics",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+  },
+  {
+    title: "People",
+    href: "/dashboard/people",
+    icon: "people",
+    roles: ["super_admin", "principal", "hod"],
+  },
+  {
+    title: "Attendance",
+    href: "#attendance",
+    icon: "attendance",
+    roles: ["super_admin", "principal", "hod", "faculty", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Fees",
+    href: "#fees",
+    icon: "fees",
+    roles: ["super_admin", "principal", "accountant", "student"],
+    disabled: true,
+    badge: "Soon",
+  },
+  {
+    title: "Audit Logs",
+    href: "#audit-logs",
+    icon: "audit",
+    roles: ["super_admin", "principal"],
+    disabled: true,
+    badge: "Soon",
+  },
+];
+
+export function getNavItemsForRole(role: UserRole): DashboardNavItem[] {
+  return DASHBOARD_NAV_ITEMS.filter((item) => item.roles.includes(role));
+}
+</file>
+
 <file path="package.json">
 {
   "name": "unierp",
@@ -6415,6 +8969,47 @@ export type ProgramWithDepartment = Program & {
 export type BatchWithRelations = Batch & {
   program: Pick<Program, "id" | "name" | "code" | "total_semesters"> | null;
   academic_year: Pick<AcademicYear, "id" | "name" | "is_current"> | null;
+};
+
+export type StudentStatus = "active" | "graduated" | "dropped" | "suspended";
+
+export type Student = {
+  id: string;
+  institution_id: string;
+  profile_id: string | null;
+  batch_id: string | null;
+  roll_number: string;
+  full_name: string;
+  email: string | null;
+  phone: string | null;
+  guardian_name: string | null;
+  guardian_phone: string | null;
+  admission_date: string | null;
+  status: StudentStatus;
+  created_at: string;
+};
+
+export type Faculty = {
+  id: string;
+  institution_id: string;
+  profile_id: string | null;
+  department_id: string | null;
+  employee_code: string;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  designation: string;
+  joining_date: string | null;
+  is_active: boolean;
+  created_at: string;
+};
+
+export type StudentWithBatch = Student & {
+  batch: Pick<Batch, "id" | "name"> | null;
+};
+
+export type FacultyWithDepartment = Faculty & {
+  department: Pick<Department, "id" | "name" | "code"> | null;
 };
 
 export type Database = {
@@ -6653,6 +9248,116 @@ export type Database = {
             columns: ["academic_year_id"];
             isOneToOne: false;
             referencedRelation: "academic_years";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      students: {
+        Row: Student;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          profile_id?: string | null;
+          batch_id?: string | null;
+          roll_number: string;
+          full_name: string;
+          email?: string | null;
+          phone?: string | null;
+          guardian_name?: string | null;
+          guardian_phone?: string | null;
+          admission_date?: string | null;
+          status?: StudentStatus;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          profile_id?: string | null;
+          batch_id?: string | null;
+          roll_number?: string;
+          full_name?: string;
+          email?: string | null;
+          phone?: string | null;
+          guardian_name?: string | null;
+          guardian_phone?: string | null;
+          admission_date?: string | null;
+          status?: StudentStatus;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "students_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "students_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "students_batch_id_fkey";
+            columns: ["batch_id"];
+            isOneToOne: false;
+            referencedRelation: "batches";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      faculty: {
+        Row: Faculty;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          profile_id?: string | null;
+          department_id?: string | null;
+          employee_code: string;
+          full_name: string;
+          email: string;
+          phone?: string | null;
+          designation?: string;
+          joining_date?: string | null;
+          is_active?: boolean;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          profile_id?: string | null;
+          department_id?: string | null;
+          employee_code?: string;
+          full_name?: string;
+          email?: string;
+          phone?: string | null;
+          designation?: string;
+          joining_date?: string | null;
+          is_active?: boolean;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "faculty_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "faculty_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "faculty_department_id_fkey";
+            columns: ["department_id"];
+            isOneToOne: false;
+            referencedRelation: "departments";
             referencedColumns: ["id"];
           },
         ];

@@ -7,7 +7,8 @@ export type NavIconKey =
   | "attendance"
   | "exams"
   | "fees"
-  | "audit";
+  | "audit"
+  | "settings";
 
 export interface DashboardNavItem {
   title: string;
@@ -70,6 +71,11 @@ const MARKS_ENTRY_ROLES: ReadonlySet<UserRole> = new Set([
   "faculty",
 ]);
 
+const INSTITUTION_ADMIN_ROLES: ReadonlySet<UserRole> = new Set([
+  "super_admin",
+  "principal",
+]);
+
 export function isAcademicAdminRole(role: UserRole): boolean {
   return ACADEMIC_ADMIN_ROLES.has(role);
 }
@@ -96,6 +102,10 @@ export function isExamAdminRole(role: UserRole): boolean {
 
 export function isMarksEntryRole(role: UserRole): boolean {
   return MARKS_ENTRY_ROLES.has(role);
+}
+
+export function isInstitutionAdminRole(role: UserRole): boolean {
+  return INSTITUTION_ADMIN_ROLES.has(role);
 }
 
 export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
@@ -137,11 +147,15 @@ export const DASHBOARD_NAV_ITEMS: readonly DashboardNavItem[] = [
   },
   {
     title: "Audit Logs",
-    href: "#audit-logs",
+    href: "/dashboard/audit-logs",
     icon: "audit",
     roles: ["super_admin", "principal"],
-    disabled: true,
-    badge: "Soon",
+  },
+  {
+    title: "Settings",
+    href: "/dashboard/settings",
+    icon: "settings",
+    roles: ["super_admin", "principal"],
   },
 ];
 

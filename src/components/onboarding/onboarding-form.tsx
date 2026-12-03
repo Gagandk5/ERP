@@ -2,10 +2,14 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { AlertCircle, Building2, LogOut } from "lucide-react";
+import { AlertCircle, Building2, CheckCircle2, LogOut } from "lucide-react";
 import { toast } from "sonner";
 import { signOutAction } from "@/app/dashboard/actions";
-import { onboardInstitutionAction } from "@/app/onboarding/actions";
+import {
+  acceptInviteAction,
+  onboardInstitutionAction,
+} from "@/app/onboarding/actions";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -17,13 +21,19 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ROLE_LABELS } from "@/lib/navigation";
 import { onboardInstitutionSchema } from "@/lib/validations/onboarding";
+import type { PendingInviteInfo } from "@/types";
 
 interface OnboardingFormProps {
   userEmail: string;
+  pendingInvite: PendingInviteInfo | null;
 }
 
-export function OnboardingForm({ userEmail }: OnboardingFormProps) {
+export function OnboardingForm({
+  userEmail,
+  pendingInvite,
+}: OnboardingFormProps) {
   const router = useRouter();
   const [institutionName, setInstitutionName] = useState("");
   const [institutionCode, setInstitutionCode] = useState("");
@@ -32,7 +42,25 @@ export function OnboardingForm({ userEmail }: OnboardingFormProps) {
   const [phone, setPhone] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
+  const [isAcceptingInvite, startAcceptInvite] = useTransition();
   const [isSigningOut, startSignOut] = useTransition();
+
+  const handleAcceptInvite = () => {
+    if (!pendingInvite) return;
+    setError(null);
+
+    startAcceptInvite(async () => {
+      const result = await acceptInviteAction({ inviteId: pendingInvite.id });
+      if (!result.ok) {
+        setError(result.message);
+        toast.error(result.message);
+        return;
+      }
+      toast.success(result.message);
+      router.replace("/dashboard");
+      router.refresh();
+    });
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,10 +129,50 @@ export function OnboardingForm({ userEmail }: OnboardingFormProps) {
         </Button>
       </div>
 
+      {pendingInvite && (
+        <Card className="border-emerald-500/40 bg-emerald-50/40 shadow-sm dark:bg-emerald-950/20">
+          <CardHeader className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-lg">
+                <CheckCircle2 className="size-5 text-emerald-600 dark:text-emerald-400" />
+                Pending Institution Invitation
+              </CardTitle>
+              <Badge variant="secondary">
+                {ROLE_LABELS[pendingInvite.role]}
+              </Badge>
+            </div>
+            <CardDescription>
+              You have been invited to join{" "}
+              <span className="font-medium text-foreground">
+                {pendingInvite.institution_name} (
+                {pendingInvite.institution_code})
+              </span>{" "}
+              as{" "}
+              <span className="font-medium text-foreground">
+                {pendingInvite.full_name}
+              </span>
+              .
+            </CardDescription>
+          </CardHeader>
+          <CardFooter>
+            <Button
+              type="button"
+              onClick={handleAcceptInvite}
+              disabled={isAcceptingInvite}
+              className="w-full"
+            >
+              {isAcceptingInvite
+                ? "Joining Institution..."
+                : `Accept Invitation & Join ${pendingInvite.institution_code}`}
+            </Button>
+          </CardFooter>
+        </Card>
+      )}
+
       <Card className="border-border/80 shadow-sm">
         <CardHeader className="space-y-1">
           <CardTitle className="text-2xl font-semibold tracking-tight">
-            College Onboarding
+            {pendingInvite ? "Or Register a New College" : "College Onboarding"}
           </CardTitle>
           <CardDescription>
             Register your institution details and initialize your Principal

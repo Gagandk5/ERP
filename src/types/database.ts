@@ -315,6 +315,31 @@ export type ExamMarkWithRelations = ExamMark & {
   student: Pick<Student, "id" | "roll_number" | "full_name" | "batch_id"> | null;
 };
 
+export type InstitutionInvite = {
+  id: string;
+  institution_id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+  invited_by: string;
+  accepted_at: string | null;
+  created_at: string;
+};
+
+export type PendingInviteInfo = {
+  id: string;
+  institution_id: string;
+  institution_name: string;
+  institution_code: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+};
+
+export type AuditLogWithActor = AuditLog & {
+  actor: Pick<Profile, "id" | "full_name" | "email" | "role"> | null;
+};
+
 export type Database = {
   public: {
     Tables: {
@@ -1093,15 +1118,64 @@ export type Database = {
           },
         ];
       };
+      institution_invites: {
+        Row: InstitutionInvite;
+        Insert: {
+          id?: string;
+          institution_id: string;
+          email: string;
+          full_name: string;
+          role?: UserRole;
+          invited_by: string;
+          accepted_at?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          institution_id?: string;
+          email?: string;
+          full_name?: string;
+          role?: UserRole;
+          invited_by?: string;
+          accepted_at?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "institution_invites_institution_id_fkey";
+            columns: ["institution_id"];
+            isOneToOne: false;
+            referencedRelation: "institutions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "institution_invites_invited_by_fkey";
+            columns: ["invited_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: Record<string, never>;
     Functions: {
+      accept_institution_invite: {
+        Args: {
+          p_invite_id: string;
+        };
+        Returns: string;
+      };
       generate_batch_invoices: {
         Args: {
           p_batch_id: string;
           p_fee_structure_id: string;
         };
         Returns: Json;
+      };
+      get_my_pending_invite: {
+        Args: Record<PropertyKey, never>;
+        Returns: Json | null;
       };
       get_user_institution_id: {
         Args: Record<PropertyKey, never>;

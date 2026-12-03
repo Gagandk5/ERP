@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { OnboardingForm } from "@/components/onboarding/onboarding-form";
 import { createClient } from "@/lib/supabase/server";
+import type { PendingInviteInfo } from "@/types";
 
 function OnboardingSkeleton() {
   return (
@@ -39,7 +40,18 @@ async function OnboardingGate() {
     redirect("/dashboard");
   }
 
-  return <OnboardingForm userEmail={user.email ?? ""} />;
+  const { data: inviteData } = await supabase.rpc("get_my_pending_invite");
+  const pendingInvite =
+    inviteData && typeof inviteData === "object" && !Array.isArray(inviteData)
+      ? (inviteData as unknown as PendingInviteInfo)
+      : null;
+
+  return (
+    <OnboardingForm
+      userEmail={user.email ?? ""}
+      pendingInvite={pendingInvite}
+    />
+  );
 }
 
 export default function OnboardingPage() {

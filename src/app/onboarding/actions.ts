@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { onboardInstitutionSchema } from "@/lib/validations/onboarding";
 
@@ -8,6 +9,10 @@ export interface OnboardingResult {
   ok: boolean;
   message: string;
 }
+
+const inviteIdSchema = z.object({
+  inviteId: z.string().uuid("Invalid invitation identifier."),
+});
 
 export async function onboardInstitutionAction(input: {
   institutionName: string;
@@ -60,5 +65,45 @@ export async function onboardInstitutionAction(input: {
   return {
     ok: true,
     message: "Institution onboarded successfully. Redirecting to dashboard...",
+  };
+}
+
+export async function acceptInviteAction(input: {
+  inviteId: string;
+}): Promise<OnboardingResult> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return { ok: false, message: "Please sign in before accepting an invite." };
+  }
+
+  const parsed = inviteIdSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      message: parsed.error.issues[0]?.message ?? "Invalid invitation.",
+    };
+  }
+
+  const { error } = await supabase.rpc("accept_institution_invite", {
+    p_invite_id: parsed.data.inviteId,
+  });
+
+  if (error) {
+    return {
+      ok: false,
+      message: error.message || "Unable to accept invitation.",
+    };
+  }
+
+  revalidatePath("/dashboard");
+  revalidatePath("/onboarding");
+
+  return {
+    ok: true,
+    message: "Invitation accepted. Entering dashboard...",
   };
 }

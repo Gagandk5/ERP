@@ -8,6 +8,7 @@ import {
   FileCheck2,
   GraduationCap,
   LayoutDashboard,
+  Settings,
   ShieldAlert,
   Users,
 } from "lucide-react";
@@ -24,6 +25,7 @@ const NAV_ICONS: Record<NavIconKey, React.ComponentType<{ className?: string }>>
   exams: FileCheck2,
   fees: CreditCard,
   audit: ShieldAlert,
+  settings: Settings,
 };
 
 interface SidebarNavProps {

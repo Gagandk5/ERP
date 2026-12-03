@@ -248,6 +248,7 @@ ALTER TABLE public.exam_marks ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 
 -- ---- exams ----
+DROP POLICY IF EXISTS "Staff and published-exam students can view exams" ON public.exams;
 CREATE POLICY "Staff and published-exam students can view exams"
   ON public.exams
   FOR SELECT
@@ -263,6 +264,7 @@ CREATE POLICY "Staff and published-exam students can view exams"
     )
   );
 
+DROP POLICY IF EXISTS "Exam admins can insert exams in their institution" ON public.exams;
 CREATE POLICY "Exam admins can insert exams in their institution"
   ON public.exams
   FOR INSERT
@@ -272,6 +274,7 @@ CREATE POLICY "Exam admins can insert exams in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Exam admins can update exams in their institution" ON public.exams;
 CREATE POLICY "Exam admins can update exams in their institution"
   ON public.exams
   FOR UPDATE
@@ -285,6 +288,7 @@ CREATE POLICY "Exam admins can update exams in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Exam admins can delete exams in their institution" ON public.exams;
 CREATE POLICY "Exam admins can delete exams in their institution"
   ON public.exams
   FOR DELETE
@@ -295,6 +299,7 @@ CREATE POLICY "Exam admins can delete exams in their institution"
   );
 
 -- ---- exam_marks ----
+DROP POLICY IF EXISTS "Staff and owning published-exam students can view exam marks" ON public.exam_marks;
 CREATE POLICY "Staff and owning published-exam students can view exam marks"
   ON public.exam_marks
   FOR SELECT
@@ -327,6 +332,7 @@ CREATE POLICY "Staff and owning published-exam students can view exam marks"
     )
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can insert exam marks" ON public.exam_marks;
 CREATE POLICY "Teaching staff and admins can insert exam marks"
   ON public.exam_marks
   FOR INSERT
@@ -336,6 +342,7 @@ CREATE POLICY "Teaching staff and admins can insert exam marks"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can update exam marks" ON public.exam_marks;
 CREATE POLICY "Teaching staff and admins can update exam marks"
   ON public.exam_marks
   FOR UPDATE
@@ -349,6 +356,7 @@ CREATE POLICY "Teaching staff and admins can update exam marks"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can delete exam marks" ON public.exam_marks;
 CREATE POLICY "Teaching staff and admins can delete exam marks"
   ON public.exam_marks
   FOR DELETE

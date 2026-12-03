@@ -138,12 +138,14 @@ ALTER TABLE public.batches ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 
 -- ---- academic_years ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution academic years" ON public.academic_years;
 CREATE POLICY "Authenticated users can view own institution academic years"
   ON public.academic_years
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can insert academic years" ON public.academic_years;
 CREATE POLICY "Principals and super admins can insert academic years"
   ON public.academic_years
   FOR INSERT
@@ -153,6 +155,7 @@ CREATE POLICY "Principals and super admins can insert academic years"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can update academic years" ON public.academic_years;
 CREATE POLICY "Principals and super admins can update academic years"
   ON public.academic_years
   FOR UPDATE
@@ -166,6 +169,7 @@ CREATE POLICY "Principals and super admins can update academic years"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can delete academic years" ON public.academic_years;
 CREATE POLICY "Principals and super admins can delete academic years"
   ON public.academic_years
   FOR DELETE
@@ -176,12 +180,14 @@ CREATE POLICY "Principals and super admins can delete academic years"
   );
 
 -- ---- departments ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution departments" ON public.departments;
 CREATE POLICY "Authenticated users can view own institution departments"
   ON public.departments
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can insert departments" ON public.departments;
 CREATE POLICY "Principals and super admins can insert departments"
   ON public.departments
   FOR INSERT
@@ -191,6 +197,7 @@ CREATE POLICY "Principals and super admins can insert departments"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can update departments" ON public.departments;
 CREATE POLICY "Principals and super admins can update departments"
   ON public.departments
   FOR UPDATE
@@ -204,6 +211,7 @@ CREATE POLICY "Principals and super admins can update departments"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can delete departments" ON public.departments;
 CREATE POLICY "Principals and super admins can delete departments"
   ON public.departments
   FOR DELETE
@@ -214,12 +222,14 @@ CREATE POLICY "Principals and super admins can delete departments"
   );
 
 -- ---- programs ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution programs" ON public.programs;
 CREATE POLICY "Authenticated users can view own institution programs"
   ON public.programs
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can insert programs" ON public.programs;
 CREATE POLICY "Principals and super admins can insert programs"
   ON public.programs
   FOR INSERT
@@ -229,6 +239,7 @@ CREATE POLICY "Principals and super admins can insert programs"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can update programs" ON public.programs;
 CREATE POLICY "Principals and super admins can update programs"
   ON public.programs
   FOR UPDATE
@@ -242,6 +253,7 @@ CREATE POLICY "Principals and super admins can update programs"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can delete programs" ON public.programs;
 CREATE POLICY "Principals and super admins can delete programs"
   ON public.programs
   FOR DELETE
@@ -252,12 +264,14 @@ CREATE POLICY "Principals and super admins can delete programs"
   );
 
 -- ---- batches ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution batches" ON public.batches;
 CREATE POLICY "Authenticated users can view own institution batches"
   ON public.batches
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can insert batches" ON public.batches;
 CREATE POLICY "Principals and super admins can insert batches"
   ON public.batches
   FOR INSERT
@@ -267,6 +281,7 @@ CREATE POLICY "Principals and super admins can insert batches"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can update batches" ON public.batches;
 CREATE POLICY "Principals and super admins can update batches"
   ON public.batches
   FOR UPDATE
@@ -280,6 +295,7 @@ CREATE POLICY "Principals and super admins can update batches"
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can delete batches" ON public.batches;
 CREATE POLICY "Principals and super admins can delete batches"
   ON public.batches
   FOR DELETE

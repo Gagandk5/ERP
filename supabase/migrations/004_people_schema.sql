@@ -67,12 +67,14 @@ ALTER TABLE public.faculty ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 
 -- ---- students ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution students" ON public.students;
 CREATE POLICY "Authenticated users can view own institution students"
   ON public.students
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Admins and HODs can insert students in their institution" ON public.students;
 CREATE POLICY "Admins and HODs can insert students in their institution"
   ON public.students
   FOR INSERT
@@ -82,6 +84,7 @@ CREATE POLICY "Admins and HODs can insert students in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can update students in their institution" ON public.students;
 CREATE POLICY "Admins and HODs can update students in their institution"
   ON public.students
   FOR UPDATE
@@ -95,6 +98,7 @@ CREATE POLICY "Admins and HODs can update students in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can delete students in their institution" ON public.students;
 CREATE POLICY "Admins and HODs can delete students in their institution"
   ON public.students
   FOR DELETE
@@ -105,12 +109,14 @@ CREATE POLICY "Admins and HODs can delete students in their institution"
   );
 
 -- ---- faculty ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution faculty" ON public.faculty;
 CREATE POLICY "Authenticated users can view own institution faculty"
   ON public.faculty
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Admins and HODs can insert faculty in their institution" ON public.faculty;
 CREATE POLICY "Admins and HODs can insert faculty in their institution"
   ON public.faculty
   FOR INSERT
@@ -120,6 +126,7 @@ CREATE POLICY "Admins and HODs can insert faculty in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can update faculty in their institution" ON public.faculty;
 CREATE POLICY "Admins and HODs can update faculty in their institution"
   ON public.faculty
   FOR UPDATE
@@ -133,6 +140,7 @@ CREATE POLICY "Admins and HODs can update faculty in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can delete faculty in their institution" ON public.faculty;
 CREATE POLICY "Admins and HODs can delete faculty in their institution"
   ON public.faculty
   FOR DELETE

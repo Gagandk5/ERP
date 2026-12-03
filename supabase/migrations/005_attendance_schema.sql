@@ -268,12 +268,14 @@ ALTER TABLE public.attendance_records ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 
 -- ---- subjects ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution subjects" ON public.subjects;
 CREATE POLICY "Authenticated users can view own institution subjects"
   ON public.subjects
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Admins and HODs can insert subjects in their institution" ON public.subjects;
 CREATE POLICY "Admins and HODs can insert subjects in their institution"
   ON public.subjects
   FOR INSERT
@@ -283,6 +285,7 @@ CREATE POLICY "Admins and HODs can insert subjects in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can update subjects in their institution" ON public.subjects;
 CREATE POLICY "Admins and HODs can update subjects in their institution"
   ON public.subjects
   FOR UPDATE
@@ -296,6 +299,7 @@ CREATE POLICY "Admins and HODs can update subjects in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod')
   );
 
+DROP POLICY IF EXISTS "Admins and HODs can delete subjects in their institution" ON public.subjects;
 CREATE POLICY "Admins and HODs can delete subjects in their institution"
   ON public.subjects
   FOR DELETE
@@ -306,12 +310,14 @@ CREATE POLICY "Admins and HODs can delete subjects in their institution"
   );
 
 -- ---- attendance_sessions ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution attendance sessions" ON public.attendance_sessions;
 CREATE POLICY "Authenticated users can view own institution attendance sessions"
   ON public.attendance_sessions
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Teaching staff and admins can insert attendance sessions" ON public.attendance_sessions;
 CREATE POLICY "Teaching staff and admins can insert attendance sessions"
   ON public.attendance_sessions
   FOR INSERT
@@ -321,6 +327,7 @@ CREATE POLICY "Teaching staff and admins can insert attendance sessions"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can update attendance sessions" ON public.attendance_sessions;
 CREATE POLICY "Teaching staff and admins can update attendance sessions"
   ON public.attendance_sessions
   FOR UPDATE
@@ -334,6 +341,7 @@ CREATE POLICY "Teaching staff and admins can update attendance sessions"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can delete attendance sessions" ON public.attendance_sessions;
 CREATE POLICY "Teaching staff and admins can delete attendance sessions"
   ON public.attendance_sessions
   FOR DELETE
@@ -344,12 +352,14 @@ CREATE POLICY "Teaching staff and admins can delete attendance sessions"
   );
 
 -- ---- attendance_records ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution attendance records" ON public.attendance_records;
 CREATE POLICY "Authenticated users can view own institution attendance records"
   ON public.attendance_records
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Teaching staff and admins can insert attendance records" ON public.attendance_records;
 CREATE POLICY "Teaching staff and admins can insert attendance records"
   ON public.attendance_records
   FOR INSERT
@@ -359,6 +369,7 @@ CREATE POLICY "Teaching staff and admins can insert attendance records"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can update attendance records" ON public.attendance_records;
 CREATE POLICY "Teaching staff and admins can update attendance records"
   ON public.attendance_records
   FOR UPDATE
@@ -372,6 +383,7 @@ CREATE POLICY "Teaching staff and admins can update attendance records"
     AND public.get_user_role() IN ('super_admin', 'principal', 'hod', 'faculty')
   );
 
+DROP POLICY IF EXISTS "Teaching staff and admins can delete attendance records" ON public.attendance_records;
 CREATE POLICY "Teaching staff and admins can delete attendance records"
   ON public.attendance_records
   FOR DELETE

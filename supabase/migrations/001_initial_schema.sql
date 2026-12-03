@@ -135,12 +135,14 @@ REVOKE UPDATE, DELETE ON public.audit_logs FROM authenticated, anon;
 -- ============================================================================
 
 -- ---- institutions ----
+DROP POLICY IF EXISTS "Users can view their own institution" ON public.institutions;
 CREATE POLICY "Users can view their own institution"
   ON public.institutions
   FOR SELECT
   TO authenticated
   USING (id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can update their own institution" ON public.institutions;
 CREATE POLICY "Principals and super admins can update their own institution"
   ON public.institutions
   FOR UPDATE
@@ -155,12 +157,14 @@ CREATE POLICY "Principals and super admins can update their own institution"
   );
 
 -- ---- profiles ----
+DROP POLICY IF EXISTS "Users can view profiles in their own institution" ON public.profiles;
 CREATE POLICY "Users can view profiles in their own institution"
   ON public.profiles
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Principals and super admins can insert profiles in their institution" ON public.profiles;
 CREATE POLICY "Principals and super admins can insert profiles in their institution"
   ON public.profiles
   FOR INSERT
@@ -170,6 +174,7 @@ CREATE POLICY "Principals and super admins can insert profiles in their institut
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Principals and super admins can update profiles in their institution" ON public.profiles;
 CREATE POLICY "Principals and super admins can update profiles in their institution"
   ON public.profiles
   FOR UPDATE
@@ -183,6 +188,7 @@ CREATE POLICY "Principals and super admins can update profiles in their institut
     AND public.get_user_role() IN ('super_admin', 'principal')
   );
 
+DROP POLICY IF EXISTS "Users can update their own profile without changing tenant or role" ON public.profiles;
 CREATE POLICY "Users can update their own profile without changing tenant or role"
   ON public.profiles
   FOR UPDATE
@@ -197,6 +203,7 @@ CREATE POLICY "Users can update their own profile without changing tenant or rol
     AND role = public.get_user_role()
   );
 
+DROP POLICY IF EXISTS "Super admins can delete profiles in their institution" ON public.profiles;
 CREATE POLICY "Super admins can delete profiles in their institution"
   ON public.profiles
   FOR DELETE
@@ -208,6 +215,7 @@ CREATE POLICY "Super admins can delete profiles in their institution"
 
 -- ---- audit_logs ----
 -- Insert-only for authenticated users within their own institution
+DROP POLICY IF EXISTS "Authenticated users can insert audit logs for their institution" ON public.audit_logs;
 CREATE POLICY "Authenticated users can insert audit logs for their institution"
   ON public.audit_logs
   FOR INSERT
@@ -218,6 +226,7 @@ CREATE POLICY "Authenticated users can insert audit logs for their institution"
   );
 
 -- Read-only for principal and super_admin roles within the same institution
+DROP POLICY IF EXISTS "Principals and super admins can view audit logs in their institution" ON public.audit_logs;
 CREATE POLICY "Principals and super admins can view audit logs in their institution"
   ON public.audit_logs
   FOR SELECT

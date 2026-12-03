@@ -414,12 +414,14 @@ ALTER TABLE public.fee_payments ENABLE ROW LEVEL SECURITY;
 -- ============================================================================
 
 -- ---- fee_structures ----
+DROP POLICY IF EXISTS "Authenticated users can view own institution fee structures" ON public.fee_structures;
 CREATE POLICY "Authenticated users can view own institution fee structures"
   ON public.fee_structures
   FOR SELECT
   TO authenticated
   USING (institution_id = public.get_user_institution_id());
 
+DROP POLICY IF EXISTS "Fee admins can insert fee structures in their institution" ON public.fee_structures;
 CREATE POLICY "Fee admins can insert fee structures in their institution"
   ON public.fee_structures
   FOR INSERT
@@ -429,6 +431,7 @@ CREATE POLICY "Fee admins can insert fee structures in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can update fee structures in their institution" ON public.fee_structures;
 CREATE POLICY "Fee admins can update fee structures in their institution"
   ON public.fee_structures
   FOR UPDATE
@@ -442,6 +445,7 @@ CREATE POLICY "Fee admins can update fee structures in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can delete fee structures in their institution" ON public.fee_structures;
 CREATE POLICY "Fee admins can delete fee structures in their institution"
   ON public.fee_structures
   FOR DELETE
@@ -452,6 +456,7 @@ CREATE POLICY "Fee admins can delete fee structures in their institution"
   );
 
 -- ---- fee_invoices ----
+DROP POLICY IF EXISTS "Fee admins and owning students can view fee invoices" ON public.fee_invoices;
 CREATE POLICY "Fee admins and owning students can view fee invoices"
   ON public.fee_invoices
   FOR SELECT
@@ -476,6 +481,7 @@ CREATE POLICY "Fee admins and owning students can view fee invoices"
     )
   );
 
+DROP POLICY IF EXISTS "Fee admins can insert fee invoices in their institution" ON public.fee_invoices;
 CREATE POLICY "Fee admins can insert fee invoices in their institution"
   ON public.fee_invoices
   FOR INSERT
@@ -485,6 +491,7 @@ CREATE POLICY "Fee admins can insert fee invoices in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can update fee invoices in their institution" ON public.fee_invoices;
 CREATE POLICY "Fee admins can update fee invoices in their institution"
   ON public.fee_invoices
   FOR UPDATE
@@ -498,6 +505,7 @@ CREATE POLICY "Fee admins can update fee invoices in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can delete fee invoices in their institution" ON public.fee_invoices;
 CREATE POLICY "Fee admins can delete fee invoices in their institution"
   ON public.fee_invoices
   FOR DELETE
@@ -508,6 +516,7 @@ CREATE POLICY "Fee admins can delete fee invoices in their institution"
   );
 
 -- ---- fee_payments ----
+DROP POLICY IF EXISTS "Fee admins and owning students can view fee payments" ON public.fee_payments;
 CREATE POLICY "Fee admins and owning students can view fee payments"
   ON public.fee_payments
   FOR SELECT
@@ -532,6 +541,7 @@ CREATE POLICY "Fee admins and owning students can view fee payments"
     )
   );
 
+DROP POLICY IF EXISTS "Fee admins can insert fee payments in their institution" ON public.fee_payments;
 CREATE POLICY "Fee admins can insert fee payments in their institution"
   ON public.fee_payments
   FOR INSERT
@@ -541,6 +551,7 @@ CREATE POLICY "Fee admins can insert fee payments in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can update fee payments in their institution" ON public.fee_payments;
 CREATE POLICY "Fee admins can update fee payments in their institution"
   ON public.fee_payments
   FOR UPDATE
@@ -554,6 +565,7 @@ CREATE POLICY "Fee admins can update fee payments in their institution"
     AND public.get_user_role() IN ('super_admin', 'principal', 'accountant')
   );
 
+DROP POLICY IF EXISTS "Fee admins can delete fee payments in their institution" ON public.fee_payments;
 CREATE POLICY "Fee admins can delete fee payments in their institution"
   ON public.fee_payments
   FOR DELETE
